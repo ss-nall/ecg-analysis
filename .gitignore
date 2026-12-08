@@ -1,0 +1,13 @@
+# Raw datasets and anything derived from patient data stay local
+data/
+artifacts/models/
+mlruns/
+*.pt
+*.ckpt
+.env
+__pycache__/
+.ipynb_checkpoints/
+.pytest_cache/
+artifacts/mlflow/
+artifacts/optuna/
+artifacts/explainability/

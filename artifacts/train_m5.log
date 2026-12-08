@@ -1,0 +1,20 @@
+2026/12/08 13:36:24 INFO mlflow.store.db.utils: Creating initial MLflow database tables...
+2026/12/08 13:36:24 INFO mlflow.store.db.utils: Updating database tables
+2026/12/08 13:36:28 INFO mlflow.tracking.fluent: Experiment with name 'cardiolens-m5' does not exist. Creating a new experiment.
+[I 2026-12-08 13:36:33,446] A new study created in RDB with name: tune-cnn
+[I 2026-12-08 13:38:56,103] Trial 0 finished with value: 0.915308493522614 and parameters: {'lr': 0.0005514718587869892, 'weight_decay': 0.0071144760093434225, 'dropout': 0.292797576724562, 'loss': 'bce', 'width': 64}. Best is trial 0 with value: 0.915308493522614.
+[I 2026-12-08 13:42:45,670] Trial 1 finished with value: 0.9165224254186419 and parameters: {'lr': 0.0013607801490147396, 'weight_decay': 1.1527987128232396e-05, 'dropout': 0.38796394086479774, 'loss': 'bce', 'width': 96}. Best is trial 1 with value: 0.9165224254186419.
+[I 2026-12-08 13:43:47,332] Trial 2 pruned. 
+[I 2026-12-08 13:45:39,438] Trial 3 pruned. 
+[I 2026-12-08 13:46:34,479] Trial 4 pruned. 
+[I 2026-12-08 13:48:23,635] Trial 5 pruned. 
+cnn: tuned in 712s, best 0.9165 {'lr': 0.0013607801490147396, 'weight_decay': 1.1527987128232396e-05, 'dropout': 0.38796394086479774, 'loss': 'bce', 'width': 96}
+cnn: final best epoch 14, val macro AUC 0.9340, 2892s
+[I 2026-12-08 14:24:44,529] A new study created in RDB with name: tune-resnet
+[I 2026-12-08 14:27:34,447] Trial 0 finished with value: 0.9046699370224708 and parameters: {'lr': 0.0005514718587869892, 'weight_decay': 0.0071144760093434225, 'dropout': 0.292797576724562, 'loss': 'bce', 'width': 48}. Best is trial 0 with value: 0.9046699370224708.
+[I 2026-12-08 14:32:09,903] Trial 1 finished with value: 0.9019252920504733 and parameters: {'lr': 0.0013607801490147396, 'weight_decay': 1.1527987128232396e-05, 'dropout': 0.38796394086479774, 'loss': 'bce', 'width': 64}. Best is trial 0 with value: 0.9046699370224708.
+[I 2026-12-08 14:33:52,372] Trial 2 pruned. 
+[I 2026-12-08 14:35:37,905] Trial 3 pruned. 
+[I 2026-12-08 14:37:17,075] Trial 4 pruned. 
+[I 2026-12-08 14:38:52,820] Trial 5 pruned. 
+resnet: tuned in 849s, best 0.9047 {'lr': 0.0005514718587869892, 'weight_decay': 0.0071144760093434225, 'dropout': 0.292797576724562, 'loss': 'bce', 'width': 48}

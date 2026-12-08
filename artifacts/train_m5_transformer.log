@@ -1,0 +1,10 @@
+[I 2026-12-08 16:09:22,407] A new study created in RDB with name: tune-transformer
+[I 2026-12-08 16:23:33,621] Trial 0 finished with value: 0.9054317481987691 and parameters: {'lr': 0.0005514718587869892, 'weight_decay': 0.0071144760093434225, 'dropout': 0.292797576724562, 'loss': 'bce', 'dim': 64, 'depth': 4}. Best is trial 0 with value: 0.9054317481987691.
+[I 2026-12-08 16:30:33,056] Trial 1 finished with value: 0.8942168313558823 and parameters: {'lr': 0.0002114653616703159, 'weight_decay': 0.008123245085588688, 'dropout': 0.3329770563201687, 'loss': 'bce', 'dim': 64, 'depth': 2}. Best is trial 0 with value: 0.9054317481987691.
+[I 2026-12-08 16:40:01,698] Trial 2 finished with value: 0.9035328005017698 and parameters: {'lr': 0.0010486361783805694, 'weight_decay': 2.621087878265438e-05, 'dropout': 0.11685785941408727, 'loss': 'focal', 'dim': 96, 'depth': 2}. Best is trial 0 with value: 0.9054317481987691.
+[I 2026-12-08 16:53:58,334] Trial 3 pruned. 
+[I 2026-12-08 17:03:26,326] Trial 4 finished with value: 0.9064709937760249 and parameters: {'lr': 0.00027832876780755863, 'weight_decay': 0.0003058656666978527, 'dropout': 0.013755408446087358, 'loss': 'bce', 'dim': 96, 'depth': 2}. Best is trial 4 with value: 0.9064709937760249.
+[I 2026-12-08 17:06:59,279] Trial 5 pruned. 
+transformer: tuned in 3460s, best 0.9065 {'lr': 0.00027832876780755863, 'weight_decay': 0.0003058656666978527, 'dropout': 0.013755408446087358, 'loss': 'bce', 'dim': 96, 'depth': 2}
+transformer: final best epoch 8, val macro AUC 0.9184, 4923s
+EXIT=0

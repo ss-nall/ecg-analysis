@@ -1,0 +1,80 @@
+# CardioLens central configuration. All paths are relative to the project root
+# unless overridden by environment variables (see .env.example).
+
+[paths]
+data_dir = "data"                 # override with CARDIOLENS_DATA_DIR
+metadata_dir = "data/metadata"    # generated inventories and reports
+artifacts_dir = "artifacts"
+
+# Dataset roots are relative to data_dir.
+[datasets.ptbxl]
+root = "ptb-xl-1.0.3/ptb-xl-a-large-publicly-available-electrocardiography-dataset-1.0.3"
+
+[datasets.chapman_shaoxing]
+root = "ecg-arrhythmia-1.0.0/a-large-scale-12-lead-electrocardiogram-database-for-arrhythmia-study-1.0.0"
+
+# NOTE: the local folder is named "chapman" but it holds the ECG-Image-Database
+# (D0 = PTB-XL subset, D1 = Emory, D2 = Ahus). It is NOT Chapman-Shaoxing.
+[datasets.ecg_image_db]
+root = "chapman"
+
+[labels]
+superclasses = ["NORM", "MI", "STTC", "CD", "HYP"]
+
+[eda]
+seed = 42
+signal_sample_per_dataset = 600   # records loaded per dataset for signal-level EDA
+image_sample = 150                # images decoded for quality metrics
+
+# --- Milestone 2 -------------------------------------------------------------
+[preprocessing]
+target_fs = 500                   # Hz, model input rate
+duration_s = 10.0                 # model input length; shorter records are zero-padded
+bandpass_hz = [0.5, 40.0]         # removes baseline wander and 50/60 Hz mains
+eval_sample_per_dataset = 300     # records used to measure cleaning effect in the notebook
+norm_fit_records = 2000           # PTB-XL TRAIN records used for per-lead mean/std
+
+[quality]                         # set from the full-dataset distributions (notebook section 5.1)
+exclude_min_flat_leads = 6        # Chapman: 969 records have exactly V1-V6 flat (limb-only); no 12-lead ECG
+flag_max_abs_mv = 10.0            # > p99 in PTB-XL; 32.77 mV = 16-bit ADC saturation
+flag_baseline_wander_mv = 0.3     # > p99.9 in every dataset
+flag_powerline_ratio = 0.1        # > p99.9 except a Chapman tail
+
+[splits]
+n_folds = 10
+val_fold = 9
+test_fold = 10                    # never used for training, tuning or normalisation
+seed = 42
+
+# --- Milestone 3 -------------------------------------------------------------
+[digitization]
+px_per_mm = 10.0                  # corrected images are rescaled so 1 mm of ECG paper = 10 px
+eval_split = "val"                # image-processing evaluation never uses the test split
+eval_records_per_subset = 12      # records per subset (D0, D1, D2); every image variant of each is processed
+dev_records = ["D0_000022", "D1_000001", "D2_000001"]  # used while developing the pipeline: excluded from evaluation
+seed = 42
+
+# --- Milestone 5 -------------------------------------------------------------
+[model]
+input_fs = 100                    # Hz. Cleaned signals are band-limited to 40 Hz, so 100 Hz loses nothing; 5x faster on CPU
+train_dataset = "ptbxl"           # Experiment A: original signals. Other datasets are external evaluation (Milestone 9)
+batch_size = 64
+max_epochs = 30
+patience = 5                      # early stopping on validation macro ROC-AUC
+seed = 42
+architectures = ["cnn", "resnet", "transformer"]
+
+[model.tuning]                    # Optuna, validation split only
+n_trials = 6
+epochs_per_trial = 4
+train_fraction = 0.5              # random half of the training split per trial (CPU budget); validation is complete
+
+# --- Milestone 6 -------------------------------------------------------------
+[uncertainty]
+ig_steps = 32                 # Integrated Gradients interpolation steps
+explain_records = 300         # validation positives per class used for attribution summaries
+ood_quantile = 0.99           # OOD threshold = this quantile of validation distances (1 % false rejections)
+target_coverage = 0.90        # selective prediction: share of validation records answered
+corruption_records = 500      # test-fold records used for controlled input failures
+min_qrs_amplitude_mv = 0.5    # gate: largest QRS over 12 leads below this is implausible (< 0.05 % of training records)
+seed = 42

@@ -1,0 +1,210 @@
+# CardioLens
+
+Research prototype for AI-assisted analysis of 12-lead ECG **images**: image → reconstructed signal → multi-label
+detection of five PTB-XL superclasses (NORM, MI, STTC, CD, HYP) with explanations, uncertainty and clinician-reviewed
+follow-up guidance.
+
+> ⚠️ Not a medical device. Outputs are potential ECG findings, not diagnoses. A negative result never rules out
+> heart disease. Do not use it for clinical decisions without clinical validation and regulatory assessment.
+
+## Architecture: one source of truth
+
+```
+src/  (all reusable logic)  →  notebooks/CardioLens_Complete_ML_Pipeline.ipynb  (research)
+                            →  backend/  (FastAPI inference, later)  →  frontend/ (React, later)
+```
+The notebook only **imports** from `src/`; it never re-implements pipeline logic.
+
+## Status
+
+| Milestone | State |
+|---|---|
+| 1. Dataset exploration, inventory, label mapping | ✅ done (notebook runs clean in a fresh kernel; mappings pending clinician review) |
+| 2. Signal cleaning, quality control, leakage-safe splits | ✅ done (sections 5–6) |
+| 3. ECG image processing: correction, layout, leads, waveform segmentation | ✅ done (sections 7–8; classical OpenCV, see limitations) |
+| 4. Image-to-signal reconstruction (calibration, mV/s signal, reference comparison) | ✅ done (section 9) |
+| 5. Feature extraction; multi-label models: CNN, ResNet, Transformer; tuning, thresholds, evaluation | ✅ done (sections 10–13) |
+| 6. Explainability (Integrated Gradients) and uncertainty: calibration, OOD, quality gate, selective prediction | ✅ done (sections 14–15) |
+| 7–10 | planned (see notebook sections 16–20) |
+
+## Setup
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests          # unit tests, no dataset needed
+python scripts/build_notebook.py --execute   # regenerate + execute the master notebook
+jupyter lab notebooks/CardioLens_Complete_ML_Pipeline.ipynb
+```
+
+If the data is not in `./data`, set the environment variable `CARDIOLENS_DATA_DIR` (absolute, or relative to
+the project root; see `.env.example` for the name; `.env` files are not auto-loaded).
+
+The first run of the notebook with `REBUILD_INVENTORY = True` (or with no cache present) scans every dataset file. On a
+OneDrive-synced folder this takes a long time. Results are cached in `data/metadata/`.
+
+## Data (not committed)
+
+Folder names are mapped to datasets in `configs/default.toml`:
+
+| Config name | Folder under `data/` | Dataset | Licence |
+|---|---|---|---|
+| `ptbxl` | `ptb-xl-1.0.3/…` | PTB-XL 1.0.3 | CC BY 4.0 |
+| `chapman_shaoxing` | `ecg-arrhythmia-1.0.0/…` | Chapman-Shaoxing / Ningbo, 45,152 records | CC BY 4.0 |
+| `ecg_image_db` | `chapman/` ⚠️ | ECG-Image-Database (D0 = PTB-XL subset, D1 = Emory, D2 = Ahus) | see paper; PTB-XL part CC BY 4.0 |
+
+⚠️ `data/chapman/` holds the **ECG-Image-Database**, not Chapman-Shaoxing.
+
+### Known data facts that affect modelling
+* **D0 records are PTB-XL records** (identical signals). D0 images must follow PTB-XL's patient split, or they leak.
+* D1 labels are GE 12SL **machine** statements, not cardiologist labels.
+* D2 (Ahus) has real paper ECGs at **50 mm/s** (others 25 mm/s), 5 s at 1000 Hz, and **no labels**.
+* Splits: folds 1–8 train, 9 val, 10 **test (never used for training, tuning or normalisation)**. `splits.csv` is
+  frozen once written. PTB-XL uses its official patient-level folds; D0 inherits its PTB-XL record's fold.
+  Chapman, D1 and D2 have no patient ids, so their splits are record-level with exact duplicates kept together.
+* Two Chapman headers (`JS01052`, `JS23074`) are malformed in the source (first lead merged into the record line).
+  They are excluded and logged in `excluded_records.csv`; the source files are not modified.
+* Chapman-Shaoxing has **no patient ids** and SNOMED-CT labels. The mapping to superclasses is partial and
+  **pending clinician review**. See `data/metadata/label_mapping_report.csv`.
+
+## Generated files (`data/metadata/`)
+`file_inventory.csv`, `dataset_inventory.csv` (one row per WFDB record), `image_inventory.csv`,
+`duplicate_record_report.csv`, `missing_data_report.csv`, `diagnostic_label_distribution.csv`,
+`label_mapping_report.csv`, `targets_*.csv`, `dataset_summary.json`, `signal_quality.csv` (every record),
+`excluded_records.csv`, `splits.csv`, `digitization_eval.csv` (Milestone 3 evaluation, validation split only). Normalisation statistics: `artifacts/preprocessing/lead_stats.json`.
+
+## ECG image digitisation (Milestone 3)
+`src.digitization.reconstruction.digitize_image(path, page=None)`: image/PDF → corrected image at 10 px/mm →
+waveform mask → rows, calibration pulses, layout → lead boxes → per-lead traces in paper mm. It returns a `status`:
+`ok`, `scale_check` (flagged), or an abstention: `no_grid`, `no_layout` or `needs_page`.
+
+Validation split, waveform agreement with the paired signals (median scale-free Pearson r, status-ok leads):
+
+| Capture | Accepted | Median r |
+|---|---|---|
+| Renders (PNG/PDF) | 100 % | 0.89–0.95 |
+| Colour scans | 100 % | 0.77–0.82 |
+| Phone photos of paper | 50–83 % | 0.63–0.78 |
+| Photo of a monitor | 33–67 % | 0.59–0.70 |
+| Black-and-white scans | D0: 0 %, D1: 100 % | D1: 0.71 |
+| D2 Schiller pages (50 mm/s) | 50–100 % | 0.24–0.59 |
+
+Limitations:
+* There are no pixel or box annotations, so there is no learned model (U-Net/YOLO investigated, not justified).
+* Lead names come from the layout's print order, not OCR. 6x1 pages need `page`.
+* These numbers measure waveform agreement only, not diagnostic accuracy.
+
+## Signal reconstruction (Milestone 4)
+`digitize_image(path, fs=500)["signal"]` returns `[10 s × fs, 12]` in mV, standard lead order. It is NaN where a
+lead was not printed (3x4: 2.5 s per lead) or failed the continuity check (gap > 40 ms or > 10 % missing).
+* **Paper speed:** row duration / measured row length, cross-checked with the 0.2 s pulse width.
+* **Gain:** pulse height minus the ink line width. With no pulse, 10 mm/mV is assumed and flagged.
+
+Validation, 1,871 valid leads (84 % of traced leads), medians:
+
+| Capture | Pearson r | MAE (mV) | Timing error (ms) |
+|---|---|---|---|
+| Renders / PDFs | 0.90–0.96 | 0.020–0.029 | 6–8 |
+| Colour scans | 0.82–0.84 | 0.034–0.038 | 22–28 |
+| Phone / monitor photos | 0.72–0.85 | 0.029–0.057 | 24–44 |
+| D2 Schiller (gain assumed) | 0.54–0.72 | 0.038–0.064 | 10–30 |
+
+All valid leads: RMSE 0.081 mV, SNR 4.8 dB, DTW 0.016 mV, amplitude error −0.04 mV. The full table is in `digitization_eval.csv` (`rec_*` columns).
+
+Limitations:
+* Per-box timing offsets on scans and photos make intervals (PR, QT) unreliable there.
+* D2 gain is assumed.
+* This is signal agreement, not diagnostic validity.
+
+## Cardiac abnormality models (Milestone 5)
+Five independent sigmoid outputs (NORM, MI, STTC, CD, HYP) on cleaned PTB-XL signals at 100 Hz (0.5–40 Hz band, so
+nothing is lost), normalised with training-split statistics. Train folds 1–8, validation fold 9, test fold 10.
+
+```bash
+python scripts/train_models.py               # Optuna search + final training for every architecture (CPU: ~3–4 h)
+python scripts/train_models.py --arch cnn    # one architecture; finished Optuna trials are reused
+mlflow ui --backend-store-uri sqlite:///artifacts/mlflow/mlflow.db   # browse runs (needs the full mlflow package)
+```
+Outputs: `artifacts/models/<arch>/best.pt` (checkpoint with params and history), `preds_val.npz`, `summary.json`.
+Load with `src.models.predict.load_model` / `predict_proba`.
+
+Test fold (2,158 records, evaluated once after every choice was made on validation), validation-optimised thresholds:
+
+| Model | Params | Macro ROC-AUC | Macro PR-AUC | Macro F1 | Micro F1 |
+|---|---|---|---|---|---|
+| **1D CNN (selected on validation)** | 426k | **0.928** | **0.826** | **0.748** | **0.781** |
+| 1D ResNet | 693k | 0.919 | 0.809 | 0.740 | 0.770 |
+| Transformer | 211k | 0.911 | 0.796 | 0.725 | 0.755 |
+
+CNN per class: sensitivity NORM 0.93, STTC 0.81, MI 0.77, CD 0.75, HYP 0.62, with specificity 0.82–0.94 and ECE 0.02–0.04.
+
+### ECG measurements and the improvement round
+`src.features.ecg_measurements.extract_features(signal, fs)` gives heart rate, RR variability, PR, QRS, QT/QTc,
+P-wave duration and amplitude, QRS axis, Sokolow-Lyon and Cornell voltage, and per-lead R/S/ST/T amplitudes. A
+measurement that fails its reliability rule is left empty and named in `flags`; nothing is filled in. For example, a
+PR is reported only when a consistent P wave is visible, so atrial fibrillation gets none. Checked indirectly against
+PTB-XL statements: QRS separates CRBBB/CLBBB from NORM (AUC 0.994/0.998), PR separates 1AVB (0.917), Sokolow-Lyon
+separates LVH (0.883). QTc is the weakest (0.731).
+
+```bash
+python scripts/train_hybrid.py   # features-only trees, hybrid, ensemble and blends; compared on validation (~2 min)
+```
+
+The validation winner blends the CNN (0.7) with gradient-boosted trees on the measurements, age and sex (0.3).
+Test fold, second look, reported next to the first:
+
+| Model | Macro ROC-AUC | Macro PR-AUC | Macro F1 | HYP sensitivity |
+|---|---|---|---|---|
+| 1D CNN (Milestone 5) | 0.928 | 0.826 | 0.748 | 0.615 |
+| **CNN + measurements blend** | **0.934** | **0.837** | **0.759** | **0.645** |
+
+The 3-model ensemble and the hybrid trees on the CNN representation did not beat the plain CNN on validation.
+Calibration error falls in every class (ECE 0.013–0.040). The weak spot in under-40s is unchanged. All candidates are
+tracked in MLflow (experiment `cardiolens-m5-improvement`), next to the Milestone 5 runs (`cardiolens-m5`).
+
+Limitations:
+* Clean PTB-XL signals only: no image-reconstructed input or external hospitals yet.
+* Small CPU search (6 short Optuna trials per model). Probabilities are not yet recalibrated.
+* Weakest in under-40s and on isolated hypertrophy (HYP).
+* Classification metrics, not clinical validity. A negative output never rules out disease.
+
+## Explainability and uncertainty (Milestone 6)
+* `src.explainability.integrated_gradients`: Integrated Gradients (Captum) on the CNN, with temporal saliency, lead
+  importance and beat-phase shares. Faithfulness check: removing the 5 % most-attributed samples drops the outputs
+  from 0.66–0.90 to 0.05–0.24, while random removal barely changes them. Plausible lead profiles for CD (V1–V2) and
+  HYP (V5–V6). Explanations show what the model used; they never confirm a diagnosis.
+* `src.clinical.uncertainty`:
+  * isotonic calibration, chosen by cross-validation within validation
+  * uncertainty = distance from the decision thresholds + disagreement between CNN, ResNet, Transformer and feature trees
+  * Mahalanobis out-of-distribution detection
+  * an input-quality gate that rejects with reasons
+  * selective prediction
+* `src.evaluation.signal_corruptions`: nine controlled input failures for testing the gate.
+
+```bash
+python scripts/fit_uncertainty.py   # fit + save the uncertainty layer (train/validation only, ~1 min)
+```
+```python
+from src.models.predict import CardioLensModel
+from src.utils.config import load_config
+m = CardioLensModel(load_config())   # networks, feature trees, blend weight, uncertainty layer
+out = m.assess(raw_mv, fs, lead_names, age=63, sex=1)
+# out: accepted / reject_reasons, calibrated probabilities, per-class decisions and thresholds,
+#      uncertainty, abstain, ood_distance, measurements, signal_quality
+```
+`assess` is the single entry point for the backend (about 0.15 s per recording after the first call). The notebook
+checks that it reproduces its own test-fold numbers from raw recordings.
+
+Test fold (third use; every threshold set on train/validation first):
+
+| | Result |
+|---|---|
+| Uncertainty ranks wrong records above right | AUROC 0.76 |
+| Answer 90 % of records (abstain on the rest) | error 0.114 → 0.103; abstained records have 2x the error |
+| Gate: severe noise, flat chest leads, non-ECG, 10x gain | 100 % rejected |
+| Gate: 10x-small gain / swapped arm electrodes | 99 % / 83 % rejected |
+| Gate: clean records rejected | 3 % |
+
+Limitations:
+* A misread sampling rate (19 % caught) and some electrode swaps pass silently, so the upload flow must confirm both.
+* Strong 50 Hz hum is rejected because the 0.5–40 Hz cleaning does not remove it (a notch filter is needed).
+* Abstaining means "cannot assess", never "normal".

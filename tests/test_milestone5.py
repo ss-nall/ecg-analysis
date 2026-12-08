@@ -1,0 +1,64 @@
+"""Milestone 5 tests: model shapes, loss, training loop, thresholds and metrics (no dataset needed)."""
+import numpy as np
+import pytest
+import torch
+
+from src.evaluation.metrics import (calibration_bins, error_analysis, evaluate_multilabel_model,
+                                    expected_calibration_error, optimise_thresholds)
+from src.models.train import FocalLoss, build_model, make_loss, train_model
+
+
+@pytest.mark.parametrize("arch", ["cnn", "resnet", "transformer"])
+def test_models_output_five_logits(arch):
+    m = build_model(arch, {})
+    assert m(torch.randn(3, 12, 1000)).shape == (3, 5)
+
+
+def test_losses():
+    y = np.array([[1, 0, 0, 0, 0], [0, 1, 1, 0, 0], [0, 0, 0, 0, 0], [1, 0, 0, 1, 1]], np.float32)
+    w = make_loss("bce_weighted", y)
+    assert torch.allclose(w.pos_weight, torch.tensor([1.0, 3.0, 3.0, 3.0, 3.0]))
+    logits = torch.tensor([[5.0, -5, -5, -5, -5]])
+    target = torch.tensor([[1.0, 0, 0, 0, 0]])
+    assert FocalLoss()(logits, target) < torch.nn.BCEWithLogitsLoss()(logits, target)  # easy examples down-weighted
+
+
+def test_training_learns_a_separable_signal(tmp_path):
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 2, (256, 5)).astype(np.float32)
+    x = torch.randn(256, 12, 1000) * 0.1
+    for k in range(5):  # class k = a 1-unit offset on lead k
+        x[:, k, :] += torch.from_numpy(y[:, k])[:, None]
+    data = {"x_train": x[:192], "y_train": y[:192], "x_val": x[192:], "y_val": y[192:], "batch_size": 32}
+    res = train_model("cnn", {"lr": 3e-3}, data, max_epochs=4, patience=4, seed=0,
+                      checkpoint=tmp_path / "m.pt", log_mlflow=False)
+    assert res["best_score"] > 0.95 and (tmp_path / "m.pt").exists() and len(res["history"]) >= 1
+
+
+def test_metrics_and_thresholds():
+    y = np.array([[1, 0], [1, 0], [0, 1], [0, 1], [0, 0], [1, 1]])
+    p = np.array([[0.9, 0.1], [0.6, 0.2], [0.3, 0.8], [0.1, 0.4], [0.2, 0.1], [0.7, 0.7]])
+    t, o = evaluate_multilabel_model(y, p, 0.5, ["A", "B"])
+    assert (t.loc["A", ["tp", "fp", "fn", "tn"]].tolist() == [3, 0, 0, 3]) and t.loc["A", "roc_auc"] == 1.0
+    assert t.loc["B", "sensitivity"] == pytest.approx(2 / 3) and t.loc["B", "specificity"] == 1.0
+    assert o["macro_f1"] == pytest.approx((1 + 0.8) / 2)
+    th = optimise_thresholds(y, p)
+    assert _f1_at(y[:, 1], p[:, 1], th[1]) == 1.0  # B separable at 0.4
+    assert expected_calibration_error(np.array([0, 1]), np.array([0.0, 1.0])) == 0
+    assert calibration_bins(y[:, 0], p[:, 0]).n.sum() == 6
+
+
+def _f1_at(y, p, t):
+    pred = p >= t
+    tp = (pred & (y == 1)).sum()
+    return 2 * tp / (pred.sum() + y.sum())
+
+
+def test_error_analysis_groups():
+    import pandas as pd
+    rng = np.random.default_rng(1)
+    y = rng.integers(0, 2, (100, 5)); p = rng.random((100, 5))
+    meta = pd.DataFrame({"sex": ["m"] * 60 + ["f"] * 35 + ["x"] * 5})
+    r = error_analysis(meta, y, p, 0.5, "sex")
+    assert set(r.sex) == {"m", "f"} and len(r) == 10  # group "x" (n=5) dropped
+    assert r.sensitivity.notna().all() and error_analysis(meta, y, p, 0.5, "sex", min_pos=1000).sensitivity.isna().all()

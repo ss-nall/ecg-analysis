@@ -1,0 +1,4 @@
+[I 2026-12-08 15:29:13,141] Using an existing study with name 'tune-resnet' instead of creating a new one.
+resnet: tuned in 2s, best 0.9047 {'lr': 0.0005514718587869892, 'weight_decay': 0.0071144760093434225, 'dropout': 0.292797576724562, 'loss': 'bce', 'width': 48}
+resnet: final best epoch 9, val macro AUC 0.9232, 2366s
+EXIT=0
