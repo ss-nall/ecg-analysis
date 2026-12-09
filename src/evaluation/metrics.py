@@ -76,3 +76,18 @@ def error_analysis(meta: pd.DataFrame, y: np.ndarray, p: np.ndarray, thresholds,
             rows.append({by: g, "class": c, "n": len(ix), "n_pos": r.n_pos, "sensitivity": r.sensitivity if r.n_pos >= min_pos else np.nan,
                          "specificity": r.specificity})
     return pd.DataFrame(rows)
+
+
+def paired_bootstrap(y: np.ndarray, p_a: np.ndarray, p_b: np.ndarray, classes=SUPERCLASSES, n: int = 1000,
+                     seed: int = 0) -> pd.DataFrame:
+    """ROC-AUC of ``p_b`` minus ``p_a`` on the same records, per class and macro: observed difference, 95 %
+    bootstrap interval and the share of resamples where ``p_b`` is better. Pairing removes the record-sampling noise
+    both models share, so small real differences become visible."""
+    rng = np.random.default_rng(seed)
+    def diffs(i):
+        d = [roc_auc_score(y[i, k], p_b[i, k]) - roc_auc_score(y[i, k], p_a[i, k]) for k in range(y.shape[1])]
+        return d + [float(np.mean(d))]
+    obs = diffs(np.arange(len(y)))
+    boot = np.array([diffs(rng.integers(0, len(y), len(y))) for _ in range(n)])
+    return pd.DataFrame({"auc_diff": obs, "ci_low": np.percentile(boot, 2.5, 0), "ci_high": np.percentile(boot, 97.5, 0),
+                         "p_better": (boot > 0).mean(0)}, index=[*classes, "macro"])

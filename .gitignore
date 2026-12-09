@@ -1,6 +1,7 @@
 # Raw datasets and anything derived from patient data stay local
 data/
 artifacts/models/
+artifacts/models_v1/
 mlruns/
 *.pt
 *.ckpt

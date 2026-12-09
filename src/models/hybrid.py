@@ -38,6 +38,25 @@ def fit_trees(X: np.ndarray, y: np.ndarray, seed: int = 42, **kw) -> list:
     return [HistGradientBoostingClassifier(**p).fit(X, y[:, k]) for k in range(y.shape[1])]
 
 
+TREE_GRID = [{"learning_rate": lr, "max_leaf_nodes": leaves, "min_samples_leaf": msl}
+             for lr in (0.03, 0.06) for leaves in (15, 31, 63) for msl in (20, 60)]
+
+
+def tune_trees(X: np.ndarray, y: np.ndarray, grid=TREE_GRID, folds: int = 4, seed: int = 42) -> tuple[dict, pd.DataFrame]:
+    """Tree hyperparameters by ``folds``-fold cross-validation *within the training split* (macro ROC-AUC), so the
+    validation split stays untouched for choosing between models."""
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import KFold
+    rows = []
+    for g in grid:
+        sc = []
+        for tr, te in KFold(folds, shuffle=True, random_state=seed).split(X):
+            sc.append(roc_auc_score(y[te], predict_trees(fit_trees(X[tr], y[tr], seed, **g), X[te]), average="macro"))
+        rows.append({**g, "cv_macro_auc": float(np.mean(sc)), "cv_sd": float(np.std(sc))})
+    tab = pd.DataFrame(rows).sort_values("cv_macro_auc", ascending=False)
+    return dict(grid[int(tab.index[0])]), tab
+
+
 def predict_trees(models: list, X: np.ndarray) -> np.ndarray:
     return np.stack([m.predict_proba(X)[:, 1] for m in models], 1)
 
@@ -46,11 +65,12 @@ def predict_trees(models: list, X: np.ndarray) -> np.ndarray:
 def embeddings(model: torch.nn.Module, x: torch.Tensor, batch: int = 256) -> np.ndarray:
     """Input of ``model.head`` for every record (the representation the network classifies from)."""
     out = []
-    h = model.head.register_forward_pre_hook(lambda m, a: out.append(a[0].clone()))
+    h = model.head.register_forward_pre_hook(lambda m, a: out.append(a[0].cpu().clone()))
+    dev = next(model.parameters()).device
     try:
         model.eval()
         for i in range(0, len(x), batch):
-            model(x[i:i + batch])
+            model(x[i:i + batch].to(dev))
     finally:
         h.remove()
     return torch.cat(out).numpy()
@@ -73,7 +93,7 @@ def load_joblib(path):
 @lru_cache(maxsize=4)
 def _trees(path):
     """Fitted trees, loaded once per process (``scripts/train_hybrid.py`` rewrites them only in a new process)."""
-    return load_joblib(path)["models"]
+    return load_joblib(path)
 
 
 def candidate_proba(name: str, p_arch: dict, F: np.ndarray, E: np.ndarray | None, model_dir, weights: dict) -> np.ndarray:
@@ -85,9 +105,10 @@ def candidate_proba(name: str, p_arch: dict, F: np.ndarray, E: np.ndarray | None
     if name == "ensemble":
         return np.mean([p_arch[a] for a in sorted(p_arch)], 0)
     if name == "features":
-        return predict_trees(_trees(model_dir / "feature_trees.joblib"), F)
+        t = _trees(model_dir / "feature_trees.joblib")  # a DataFrame is cut to the columns the trees were fit on
+        return predict_trees(t["models"], F[t["columns"]].values if isinstance(F, pd.DataFrame) else F)
     if name == "hybrid":
-        return predict_trees(_trees(model_dir / "hybrid_trees.joblib"), np.hstack([E, F]))
+        return predict_trees(_trees(model_dir / "hybrid_trees.joblib")["models"], np.hstack([E, F]))
     base, other = name.split("+")
     return blend(candidate_proba(base, p_arch, F, E, model_dir, weights),
                  candidate_proba(other, p_arch, F, E, model_dir, weights), weights[name])

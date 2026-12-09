@@ -34,6 +34,15 @@ def test_training_learns_a_separable_signal(tmp_path):
                       checkpoint=tmp_path / "m.pt", log_mlflow=False)
     assert res["best_score"] > 0.95 and (tmp_path / "m.pt").exists() and len(res["history"]) >= 1
 
+    # iteration 2 recipe: auxiliary subclass outputs + random 2.5 s crops + noise; predictions stay 5 superclasses
+    data["y_train_aux"], data["fs"] = np.c_[y[:192, :2], 1 - y[:192, :1]], 100
+    res = train_model("cnn", {"lr": 3e-3, "aux_weight": 0.5, "crop_s": 2.5, "noise": 0.05}, data, max_epochs=4,
+                      patience=4, seed=0, checkpoint=tmp_path / "m2.pt", log_mlflow=False)
+    from src.models.predict import load_model
+    from src.models.train import predict_logits
+    m, ck = load_model(tmp_path / "m2.pt")
+    assert ck["params"]["n_aux"] == 3 and predict_logits(m, x[192:]).shape == (64, 5) and res["best_score"] > 0.9
+
 
 def test_metrics_and_thresholds():
     y = np.array([[1, 0], [1, 0], [0, 1], [0, 1], [0, 0], [1, 1]])

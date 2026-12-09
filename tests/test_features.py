@@ -29,6 +29,8 @@ def test_measurements_on_constructed_ecg():
         assert abs(f["qrs_ms"] - 1000 * qrs) <= 12, (qrs, f["qrs_ms"])
         assert 110 <= f["pr_ms"] <= 190 and 300 <= f["qt_ms"] <= 480 and f["p_amp_ii_mv"] > 0.1
         assert abs(f["r_II_mv"] - 1.2) < 0.1 and np.isfinite(f["sokolow_lyon_mv"])
+        assert f["p_area_II_mv_ms"] > 0 and f["p_V1_neg_mv"] < 0 and f["ptf_V1_mv_ms"] > 0  # V1 is an inverted copy
+        assert f["q_II_mv"] > -0.01 and f["qrs_area_II_mv_ms"] > 0 and f["qrs_voltage_sum_mv"] > 5
 
 
 def test_no_p_wave_reports_no_pr():
@@ -38,6 +40,7 @@ def test_no_p_wave_reports_no_pr():
         x -= (0.15 * np.exp(-(t - r + 0.16) ** 2 / (2 * 0.02 ** 2)))[:, None] * np.array([0.6, 1, 0.4, -0.8, 0.1, 0.7, -0.5, 0.3, 0.8, 1.2, 1.1, 0.9], np.float32)
     f = extract_features(x, FS)
     assert np.isnan(f["pr_ms"]) and np.isnan(f["p_amp_ii_mv"]) and "no_consistent_p_wave" in f["flags"]
+    assert np.isnan(f["ptf_V1_mv_ms"]) and np.isnan(f["p_area_II_mv_ms"])
     assert np.isfinite(f["qrs_ms"])
 
 

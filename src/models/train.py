@@ -28,21 +28,28 @@ DEFAULTS = {
     "resnet": {"width": 64, "dropout": 0.2},
     "transformer": {"dim": 64, "depth": 3, "dropout": 0.1},
 }
-TRAIN_DEFAULTS = {"lr": 1e-3, "weight_decay": 1e-4, "loss": "bce"}
+TRAIN_DEFAULTS = {"lr": 1e-3, "weight_decay": 1e-4, "loss": "bce", "aux_weight": 0.0, "crop_s": 0.0, "noise": 0.0}
+N_MAIN = 5  # the five superclass outputs; auxiliary outputs (if any) follow them
 
 
 def build_model(arch: str, params: dict) -> nn.Module:
-    """Model from its architecture name and the arch-specific keys of ``params`` (extra keys ignored)."""
+    """Model from its architecture name and the arch-specific keys of ``params`` (extra keys ignored).
+    ``params["n_aux"]`` extra outputs (auxiliary diagnostic subclasses) follow the five superclass outputs."""
     p = {**DEFAULTS[arch], **{k: v for k, v in params.items() if k in DEFAULTS[arch]}}
+    n_out = N_MAIN + int(params.get("n_aux", 0))
     if arch == "cnn":
-        return ECGCNN(**p)
+        return ECGCNN(n_classes=n_out, **p)
     if arch == "resnet":
-        return ECGResNet(p)
-    return ECGTransformer(**p)
+        return ECGResNet(p, n_classes=n_out)
+    return ECGTransformer(n_classes=n_out, **p)
+
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def set_seed(seed: int) -> None:
-    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)  # also seeds CUDA
+    torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
 
 
 class FocalLoss(nn.Module):
@@ -74,8 +81,21 @@ def to_input(signals: np.ndarray, stats: dict) -> torch.Tensor:
 
 @torch.no_grad()
 def predict_logits(model: nn.Module, x: torch.Tensor, batch: int = 256) -> np.ndarray:
+    """Superclass logits ``[n, 5]`` (auxiliary outputs, if the model has them, are dropped)."""
     model.eval()
-    return torch.cat([model(x[i:i + batch]) for i in range(0, len(x), batch)]).numpy()
+    dev = next(model.parameters()).device  # inputs stay on the CPU; each batch goes to the model's device
+    return torch.cat([model(x[i:i + batch].to(dev))[:, :N_MAIN].cpu() for i in range(0, len(x), batch)]).numpy()
+
+
+def _augment(xb: torch.Tensor, crop: int, noise: float) -> torch.Tensor:
+    """Random crop of ``crop`` samples (0 = full length) and Gaussian noise (normalised units). No amplitude
+    scaling: voltage is diagnostic (hypertrophy criteria)."""
+    if crop and crop < xb.shape[-1]:
+        start = torch.randint(0, xb.shape[-1] - crop + 1, (len(xb),))
+        xb = torch.stack([x[:, s:s + crop] for x, s in zip(xb, start.tolist())])
+    if noise:
+        xb = xb + noise * torch.randn_like(xb)
+    return xb
 
 
 def macro_auc(y: np.ndarray, p: np.ndarray) -> float:
@@ -93,18 +113,23 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
     import mlflow
     set_seed(seed)
     hp = {**TRAIN_DEFAULTS, **params}
-    model = build_model(arch, hp)
-    loss_fn = make_loss(hp["loss"], data["y_train"])
+    aux = hp["aux_weight"] > 0
+    if aux:
+        hp["n_aux"] = data["y_train_aux"].shape[1]
+    model = build_model(arch, hp).to(DEVICE)
+    loss_fn = make_loss(hp["loss"], data["y_train"]).to(DEVICE)
+    crop = int(hp["crop_s"] * data.get("fs", 100))
     opt = torch.optim.AdamW(model.parameters(), lr=hp["lr"], weight_decay=hp["weight_decay"])
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=2)
     xt, yt = data["x_train"], torch.from_numpy(data["y_train"].astype(np.float32))
+    yaux = torch.from_numpy(data["y_train_aux"].astype(np.float32)) if aux else None
     bs, n = data.get("batch_size", 64), len(xt)
     history, best = [], {"score": -np.inf, "epoch": -1, "state": None}
     run = mlflow.start_run(run_name=f"{arch}{'-trial' if trial else ''}", nested=mlflow.active_run() is not None) \
         if log_mlflow else None
     try:
         if run:
-            mlflow.log_params({"arch": arch, **hp, "n_train": n, "seed": seed,
+            mlflow.log_params({"arch": arch, **hp, "n_train": n, "seed": seed, "device": DEVICE.type,
                                "n_params": sum(p.numel() for p in model.parameters())})
         for epoch in range(max_epochs):
             t0 = time.time(); model.train()
@@ -113,12 +138,17 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
             for i in range(0, n, bs):
                 idx = perm[i:i + bs]
                 opt.zero_grad()
-                loss = loss_fn(model(xt[idx]), yt[idx])
+                out = model(_augment(xt[idx].to(DEVICE), crop, hp["noise"]))
+                loss = loss_fn(out[:, :N_MAIN], yt[idx].to(DEVICE))
+                if aux:  # auxiliary subclass targets: finer supervision (e.g. LVH vs atrial overload inside HYP)
+                    loss = loss + hp["aux_weight"] * nn.functional.binary_cross_entropy_with_logits(
+                        out[:, N_MAIN:], yaux[idx].to(DEVICE))
                 loss.backward()
                 opt.step()
                 total += loss.item() * len(idx)
             logits = predict_logits(model, data["x_val"])
-            val_loss = float(loss_fn(torch.from_numpy(logits), torch.from_numpy(data["y_val"].astype(np.float32))))
+            val_loss = float(loss_fn(torch.from_numpy(logits).to(DEVICE),
+                                     torch.from_numpy(data["y_val"].astype(np.float32)).to(DEVICE)))
             score = macro_auc(data["y_val"], logits)
             rec = {"epoch": epoch + 1, "train_loss": total / n, "val_loss": val_loss, "val_macro_auc": score,
                    "lr": opt.param_groups[0]["lr"], "seconds": time.time() - t0}
@@ -128,7 +158,7 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
             sched.step(score)
             if score > best["score"]:
                 best = {"score": score, "epoch": epoch + 1,
-                        "state": {k: v.detach().clone() for k, v in model.state_dict().items()}}
+                        "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}  # CPU: loads anywhere
             if trial is not None:
                 import optuna
                 trial.report(score, epoch)

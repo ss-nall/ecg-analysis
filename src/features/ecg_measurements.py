@@ -8,6 +8,9 @@ otherwise it is NaN and named in ``flags``. PR and the P wave are reported only 
 beat and the PR is consistent beat to beat (atrial fibrillation has no P waves; DWT would otherwise place one
 anyway). Nothing is filled in or guessed.
 
+Version 2 (after Milestone 6) adds the atrial-overload and Q-wave measurements: P area in II, P in V1 (positive /
+negative parts, terminal force), Q amplitude and net QRS area per lead, 12-lead QRS voltage sum and R/S ratio in V1.
+
 Limits: P and T boundaries come from lead II only, and DWT delineation is the least reliable step; paced rhythms
 and severe noise are not special-cased (they show up as flags or implausible values, not as corrected ones).
 """
@@ -64,10 +67,12 @@ def extract_features(sig: np.ndarray, fs: float) -> dict:
     import neurokit2 as nk
     out = {k: np.nan for k in ("hr_bpm", "rr_mean_ms", "rr_sdnn_ms", "rr_rmssd_ms", *RANGES_MS, "qtc_bazett_ms",
                                "qtc_fridericia_ms", "p_amp_ii_mv", "qrs_axis_deg", "sokolow_lyon_mv", "cornell_mv",
-                               "beat_consistency")}
+                               "beat_consistency", "p_V1_pos_mv", "p_V1_neg_mv", "ptf_V1_mv_ms", "p_area_II_mv_ms",
+                               "qrs_voltage_sum_mv", "rs_ratio_V1")}
     for lead in LEADS:
-        for m in ("r", "s", "st", "t"):
+        for m in ("r", "s", "q", "st", "t"):
             out[f"{m}_{lead}_mv"] = np.nan
+        out[f"qrs_area_{lead}_mv_ms"] = np.nan
     flags = []
     ii = sig[:, 1].astype(float)
     try:
@@ -124,21 +129,32 @@ def extract_features(sig: np.ndarray, fs: float) -> dict:
     st_i = off + ms(60)
     for j, lead in enumerate(LEADS):
         out[f"r_{lead}_mv"], out[f"s_{lead}_mv"] = float(qrs[:, j].max()), float(qrs[:, j].min())
+        out[f"q_{lead}_mv"] = float(min(0.0, qrs[:ms(40), j].min()))  # initial negative deflection (Q wave)
+        out[f"qrs_area_{lead}_mv_ms"] = float(qrs[:, j].sum() * 1000 / fs)
         if st_i < len(med):
             out[f"st_{lead}_mv"] = float(med[st_i, j] - base[j])
         tw = med[off + ms(100):t_end, j] - base[j]
         if len(tw):
             out[f"t_{lead}_mv"] = float(tw[np.argmax(np.abs(tw))])
-    pw = med[max(0, on - ms(250)):max(1, on - ms(40)), 1] - base[1]
+    p_win = slice(max(0, on - ms(250)), max(1, on - ms(40)))
+    pw, pv1 = med[p_win, 1] - base[1], med[p_win, 6] - base[6]
     out["p_amp_ii_mv"] = float(pw[np.argmax(np.abs(pw))])
+    # atrial overload: P area in II, biphasic P in V1 and its negative terminal force (area of the negative part in
+    # the second half of the P window, mV*ms; the classic criterion is depth x duration)
+    out["p_area_II_mv_ms"] = float(np.abs(pw).sum() * 1000 / fs)
+    out["p_V1_pos_mv"], out["p_V1_neg_mv"] = float(max(0.0, pv1.max())), float(min(0.0, pv1.min()))
+    out["ptf_V1_mv_ms"] = float(-np.clip(pv1[len(pv1) // 2:], None, 0).sum() * 1000 / fs)
     if np.isnan(out["pr_ms"]) or abs(out["p_amp_ii_mv"]) < P_MIN_MV:  # no P wave we can trust: report none of it
-        out.update(pr_ms=np.nan, p_dur_ms=np.nan, p_amp_ii_mv=np.nan)
+        out.update(pr_ms=np.nan, p_dur_ms=np.nan, p_amp_ii_mv=np.nan, p_area_II_mv_ms=np.nan, p_V1_pos_mv=np.nan,
+                   p_V1_neg_mv=np.nan, ptf_V1_mv_ms=np.nan)
         flags.append("no_consistent_p_wave")
     flags += [f"{k}_unreliable" for k in ("qt_ms", "p_dur_ms") if np.isnan(out[k]) and not (k == "p_dur_ms" and "no_consistent_p_wave" in flags)]
     net = lambda lead: out[f"r_{lead}_mv"] + out[f"s_{lead}_mv"]
     out["qrs_axis_deg"] = float(np.degrees(np.arctan2(net("aVF"), net("I"))))
     out["sokolow_lyon_mv"] = -out["s_V1_mv"] + max(out["r_V5_mv"], out["r_V6_mv"])
     out["cornell_mv"] = out["r_aVL_mv"] - out["s_V3_mv"]
+    out["qrs_voltage_sum_mv"] = float(sum(out[f"r_{l}_mv"] - out[f"s_{l}_mv"] for l in LEADS))
+    out["rs_ratio_V1"] = float(min(20.0, out["r_V1_mv"] / max(-out["s_V1_mv"], 0.05)))  # tall R in V1: RVH
     return {**out, "flags": ";".join(flags)}
 
 

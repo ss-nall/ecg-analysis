@@ -167,6 +167,14 @@ Limitations:
 * Weakest in under-40s and on isolated hypertrophy (HYP).
 * Classification metrics, not clinical validity. A negative output never rules out disease.
 
+## Iteration 2 training on a GPU (Google Colab)
+
+`scripts/train_v2.py` (CNN recipe experiments: auxiliary PTB-XL subclass outputs, random-crop augmentation) runs on CUDA
+when available and resumes after interruptions. To run it on Colab: `python scripts/make_colab_bundle.py` builds
+`data/colab_bundle/cardiolens_colab_bundle.zip` (PTB-XL train/validation signals and labels only, no test fold, no
+demographics); upload it to a private Google Drive folder and run `notebooks/colab_training.ipynb`. Compare runs on
+validation with `python scripts/compare_v2.py`. GPU results differ slightly from CPU runs.
+
 ## Explainability and uncertainty (Milestone 6)
 * `src.explainability.integrated_gradients`: Integrated Gradients (Captum) on the CNN, with temporal saliency, lead
   importance and beat-phase shares. Faithfulness check: removing the 5 % most-attributed samples drops the outputs

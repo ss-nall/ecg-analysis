@@ -64,7 +64,7 @@ class CardioLensModel:
         feats = extract_features(s500, 500)
         fdf = pd.DataFrame([{**feats, "ecg_id": 0}])
         X = tabular(fdf, pd.DataFrame({"age": [np.nan if age is None else age],
-                                       "sex": [np.nan if sex is None else sex]}, index=[0])).values
+                                       "sex": [np.nan if sex is None else sex]}, index=[0]))
         dist = u["ood"].score(embeddings(self.models["cnn"], to_input(s100[None], self.stats)))
         gate = quality_gate(pd.DataFrame([quality]), fdf, dist, u["ood_threshold"], self.cfg["quality"],
                             u["min_qrs_amplitude_mv"]).iloc[0]
