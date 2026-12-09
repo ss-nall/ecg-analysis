@@ -2,3 +2,6 @@
 # Colab already provides torch (CUDA build), numpy, pandas, scipy and scikit-learn; they are deliberately NOT listed,
 # so pip keeps Colab's matching CUDA/NumPy builds. requirements.txt stays the full local (Windows, CPU) environment.
 mlflow-skinny==3.18.0
+# mlflow-skinny does not pull these in, but its SQLite tracking store (MLFLOW_TRACKING_URI=sqlite:///...) needs them
+alembic>=1.18
+sqlalchemy>=2.0
