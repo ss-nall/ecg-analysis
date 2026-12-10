@@ -94,3 +94,19 @@ def test_interrupted_training_resumes_to_the_same_result(tmp_path):
     resumed = train_model("cnn", {}, d, max_epochs=3, patience=10, seed=1, checkpoint=ck, log_mlflow=False)
     assert [h["val_macro_auc"] for h in resumed["history"]] == pytest.approx([h["val_macro_auc"] for h in full["history"]])
     assert not (tmp_path / "b" / "last.pt").exists()
+
+
+def test_training_with_printed_page_copies():
+    from src.digitization.lead_detection import printed_copies
+    rng = np.random.default_rng(0)
+    raw = rng.normal(size=(32, 1000, 12)).astype(np.float32)
+    pc = printed_copies(raw, 100, (0.5, 40.0))
+    assert pc.shape == raw.shape and not np.isnan(pc).any()
+    # outside its 2.5 s column a lead carries no ECG signal any more (filled, then filtered)
+    assert np.abs(pc[:, 750:, 0]).mean() < 0.2 * np.abs(pc[:, :250, 0]).mean()
+    x, xp = torch.from_numpy(raw.transpose(0, 2, 1).copy()), torch.from_numpy(pc.transpose(0, 2, 1).copy())
+    y = (rng.random((32, 5)) > 0.5).astype(np.float32)
+    d = {"x_train": x, "y_train": y, "x_val": x[:16], "y_val": y[:16], "batch_size": 8,
+         "x_train_printed": xp, "x_val_printed": xp[:16]}
+    res = train_model("cnn", {"printed_p": 0.5}, d, max_epochs=2, patience=5, seed=1, log_mlflow=False)
+    assert "val_macro_auc_printed" in res["history"][0]

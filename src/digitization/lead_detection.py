@@ -63,3 +63,16 @@ def printed_view(x, fs: float, lead_names: list[str], layout: str = "3x4+1"):
                 j = lead_names.index(lead)
                 out[int(t0 * fs):int(t1 * fs), j] = np.asarray(x)[int(t0 * fs):int(t1 * fs), j]
     return out
+
+
+def printed_copies(signals, fs: float, band_hz: tuple[float, float], layout: str = "3x4+1"):
+    """Cleaned ``[n, samples, 12]`` mV records -> what the app's model input would be for a page of ``layout``.
+
+    Same steps as ``clean_ecg`` on a reconstructed page: gaps from ``printed_view``, ``fill_nans``, band-pass.
+    Used to train and validate with the printed-layout gaps (Experiment B').
+    """
+    import numpy as np
+    from src.preprocessing.signal_cleaning import bandpass, fill_nans
+    leads = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
+    out = np.stack([fill_nans(printed_view(x, fs, leads, layout))[0] for x in signals])
+    return bandpass(out.transpose(1, 0, 2), fs, *band_hz).transpose(1, 0, 2).astype(np.float32)  # filter along time

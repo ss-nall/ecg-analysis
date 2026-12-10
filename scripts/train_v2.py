@@ -37,6 +37,8 @@ EXPERIMENTS = {  # name: (overrides of the M5 CNN params, schedule overrides)
     "cnn_aux_crop": ({"aux_weight": 0.5, "crop_s": 2.5, "noise": 0.05}, LONG),
     "cnn_wide_aux": ({"aux_weight": 0.5, "width": 128}, {}),
     "cnn_wide_aux_crop": ({"aux_weight": 0.5, "crop_s": 2.5, "noise": 0.05, "width": 128}, LONG),
+    # iteration 3: half of each batch as a printed 3x4 page would give it (Experiment B'); selection on full + printed val
+    "cnn_aux_crop_print": ({"aux_weight": 0.5, "crop_s": 2.5, "noise": 0.05, "printed_p": 0.5}, LONG),
 }
 
 
@@ -58,7 +60,10 @@ if __name__ == "__main__":
     base = json.loads((art / "models" / "cnn" / "summary.json").read_text())["params"]
     mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI") or "sqlite:///" + (art / "mlflow" / "mlflow.db").as_posix())
     mlflow.set_experiment("cardiolens-v2")
-    data = load_model_splits(cfg, ("train", "val"))
+    printed = any(EXPERIMENTS[n][0].get("printed_p") for n in a.exp)
+    if printed and any(not EXPERIMENTS[n][0].get("printed_p") for n in a.exp):
+        ap.error("run printed-layout experiments separately (they change how the best epoch is selected)")
+    data = load_model_splits(cfg, ("train", "val"), printed=printed)
     data["batch_size"], data["fs"] = mc["batch_size"], mc["input_fs"]
     data["y_train_aux"], aux_names = subclass_targets(cfg, data["ids_train"])
     for name in a.exp:
@@ -74,10 +79,15 @@ if __name__ == "__main__":
                               sched.get("patience", mc["patience"]), seed, checkpoint=out / "best.pt")
             p = expit(predict_logits(res["model"], data["x_val"]))
             np.savez(out / "preds_val.npz", ecg_id=data["ids_val"], y=data["y_val"], p=p)
+            if printed:
+                np.savez(out / "preds_val_printed.npz", ecg_id=data["ids_val"], y=data["y_val"],
+                         p=expit(predict_logits(res["model"], data["x_val_printed"])))
             (out / "summary.json").write_text(json.dumps({"experiment": name, "seed": seed, "params": {**base, **over},
                                                           "best_epoch": res["best_epoch"], "val_macro_auc": res["best_score"],
                                                           "aux_targets": aux_names if over.get("aux_weight") else [],
                                                           "device": str(DEVICE), "torch": torch.__version__,
                                                           "seconds": time.time() - t}, indent=2))
+            if printed:
+                print(f"{tag}: printed-page val macro AUC {res['history'][res['best_epoch'] - 1]['val_macro_auc_printed']:.4f}", flush=True)
             print(f"{tag}: best epoch {res['best_epoch']}, val macro AUC {macro_auc(data['y_val'], p):.4f}, "
                   f"HYP AUC {macro_auc(data['y_val'][:, [4]], p[:, [4]]):.4f}, {time.time() - t:.0f}s", flush=True)

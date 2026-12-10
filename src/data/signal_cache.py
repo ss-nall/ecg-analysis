@@ -62,9 +62,10 @@ def build_ptbxl_cache(cfg: dict, splits: pd.DataFrame, excluded: pd.DataFrame, r
     return np.load(sig_file, mmap_mode="r"), pd.read_csv(idx_file)
 
 
-def load_model_splits(cfg: dict, splits_wanted=("train", "val")) -> dict:
+def load_model_splits(cfg: dict, splits_wanted=("train", "val"), printed: bool = False) -> dict:
     """Normalised model inputs per split: ``x_<split>`` tensor ``[n, 12, samples]``, ``y_<split>`` targets,
-    ``ids_<split>`` ecg ids, plus ``stats`` (training-split lead statistics). Training code asks for train/val only."""
+    ``ids_<split>`` ecg ids, plus ``stats`` (training-split lead statistics). Training code asks for train/val only.
+    ``printed``: also ``x_<split>_printed``, the same records as a printed 3x4 page would give them (``printed_copies``)."""
     from src.models.train import to_input
     from src.preprocessing.normalization import load_stats
     m = cfg["paths"]["metadata_dir"]
@@ -76,4 +77,8 @@ def load_model_splits(cfg: dict, splits_wanted=("train", "val")) -> dict:
         r = used[used.split == sp]
         out[f"x_{sp}"], out[f"y_{sp}"] = to_input(sig[r.row.values], stats), r[SUPERCLASSES].values.astype(np.float32)
         out[f"ids_{sp}"] = r.ecg_id.values
+        if printed:
+            from src.digitization.lead_detection import printed_copies
+            out[f"x_{sp}_printed"] = to_input(printed_copies(sig[r.row.values], cfg["model"]["input_fs"],
+                                                             tuple(cfg["preprocessing"]["bandpass_hz"])), stats)
     return out

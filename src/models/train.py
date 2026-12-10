@@ -32,7 +32,8 @@ DEFAULTS = {
     "transformer": {"dim": 64, "depth": 3, "dropout": 0.1},
     "image_cnn": {"width": 32, "dropout": 0.3},  # Experiment C: 2D CNN on the ECG page image
 }
-TRAIN_DEFAULTS = {"lr": 1e-3, "weight_decay": 1e-4, "loss": "bce", "aux_weight": 0.0, "crop_s": 0.0, "noise": 0.0}
+TRAIN_DEFAULTS = {"lr": 1e-3, "weight_decay": 1e-4, "loss": "bce", "aux_weight": 0.0, "crop_s": 0.0, "noise": 0.0,
+                  "printed_p": 0.0}  # share of each batch swapped for its printed-page version (x_train_printed)
 N_MAIN = 5  # the five superclass outputs; auxiliary outputs (if any) follow them
 
 
@@ -155,7 +156,11 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
             for i in bar:
                 idx = perm[i:i + bs]
                 opt.zero_grad()
-                out = model(_augment(xt[idx].to(DEVICE), crop, hp["noise"]))
+                xb = xt[idx]
+                if hp["printed_p"]:
+                    swap = torch.rand(len(idx)) < hp["printed_p"]
+                    xb = torch.where(swap[:, None, None], data["x_train_printed"][idx], xb)
+                out = model(_augment(xb.to(DEVICE), crop, hp["noise"]))
                 loss = loss_fn(out[:, :N_MAIN], yt[idx].to(DEVICE))
                 if aux:  # auxiliary subclass targets: finer supervision (e.g. LVH vs atrial overload inside HYP)
                     loss = loss + hp["aux_weight"] * nn.functional.binary_cross_entropy_with_logits(
@@ -167,7 +172,11 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
             val_loss = float(loss_fn(torch.from_numpy(logits).to(DEVICE),
                                      torch.from_numpy(data["y_val"].astype(np.float32)).to(DEVICE)))
             score = macro_auc(data["y_val"], logits)
+            if "x_val_printed" in data:  # select on full recordings and printed pages equally
+                score_printed = macro_auc(data["y_val"], predict_logits(model, data["x_val_printed"], batch=data.get("eval_batch", 256)))
+                score = (score + score_printed) / 2
             rec = {"epoch": epoch + 1, "train_loss": total / n, "val_loss": val_loss, "val_macro_auc": score,
+                   **({"val_macro_auc_printed": score_printed} if "x_val_printed" in data else {}),
                    "lr": opt.param_groups[0]["lr"], "seconds": time.time() - t0}
             history.append(rec)
             if data.get("progress"):
