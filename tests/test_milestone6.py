@@ -91,7 +91,8 @@ def test_corruptions_change_the_signal_as_described():
 import pytest
 
 
-@pytest.mark.parametrize("hybrid,bundle", [("hybrid", "uncertainty"), ("hybrid_v2", "uncertainty_v2")])
+@pytest.mark.parametrize("hybrid,bundle", [("hybrid", "uncertainty"), ("hybrid_v2", "uncertainty_v2"),
+                                           ("hybrid_v3", "uncertainty_v3")])
 def test_saved_model_reproduces_saved_test_predictions(hybrid, bundle):
     """CardioLensModel.assess on raw recordings = the notebook's final-model test predictions (needs local data);
     Milestone 6 model and iteration 2 model."""

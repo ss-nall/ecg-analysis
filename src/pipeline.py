@@ -30,8 +30,8 @@ DIGITIZATION_TEXT = {
     "scale_check": "the printed timing does not match the detected layout, so timing and amplitude are untrustworthy",
 }
 IMAGE_NOTE = ("Results from ECG images are less reliable than from digital recordings: a printed page shows only "
-              "2.5 seconds of most leads, and the model can then over-call heart-attack patterns and miss thickening "
-              "patterns (validation report, Experiment B′). Treat image results as research output only.")
+              "2.5 seconds of most leads, and reading the trace from a picture adds error, more so for photos "
+              "(validation report, Experiments B and B′). Treat image results as research output only.")
 MIN_LEADS = 8  # fewer reconstructed leads than this: too little of the ECG to assess
 
 

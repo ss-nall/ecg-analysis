@@ -63,7 +63,7 @@ max_epochs = 30
 patience = 5                      # early stopping on validation macro ROC-AUC
 seed = 42
 architectures = ["cnn", "resnet", "transformer"]
-deployed = "uncertainty_v2"       # artefact folder (artifacts/models/<deployed>/uncertainty.joblib) CardioLensModel loads
+deployed = "uncertainty_v3"       # artefact folder (artifacts/models/<deployed>/uncertainty.joblib) CardioLensModel loads
 
 [model.tuning]                    # Optuna, validation split only
 n_trials = 6

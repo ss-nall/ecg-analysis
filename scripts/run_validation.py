@@ -1,7 +1,7 @@
 """Milestone 9 evaluation runs (the deployed model, through the same code the backend uses).
 
-Usage: python scripts/run_validation.py [--part expB --part external_images --part robustness --part chapman] [--rebuild]
-Each part writes artifacts/validation/<part>.csv (one row per image or record: pipeline status, gate result,
+Usage: python scripts/run_validation.py [--part expB --part external_images --part robustness --part chapman] [--rebuild] [--bundle uncertainty_v3]
+Each part writes artifacts/validation/<bundle>/<part>.csv (one row per image or record: pipeline status, gate result,
 uncertainty, OOD distance, calibrated probabilities, labels). Existing files are kept unless --rebuild.
 
 * expB             every D0 image (12 capture variants) of the PTB-XL test-fold records (Experiment B; Experiment A
@@ -29,12 +29,12 @@ from src.utils.config import load_config
 _M = None
 
 
-def _init():
+def _init(bundle):
     global _M
     import torch
     torch.set_num_threads(1)
     from src.models.predict import CardioLensModel
-    _M = CardioLensModel(load_config())
+    _M = CardioLensModel(load_config(), bundle)
 
 
 def _row(a: dict | None) -> dict:
@@ -74,8 +74,8 @@ def _signal_job(job):
         return {**meta, "status": f"error:{type(e).__name__}", **_row(None)}
 
 
-def run(jobs, fn, out: Path, workers: int):
-    with ProcessPoolExecutor(workers, initializer=_init) as ex:
+def run(jobs, fn, out: Path, workers: int, bundle: str):
+    with ProcessPoolExecutor(workers, initializer=_init, initargs=(bundle,)) as ex:
         rows = list(ex.map(fn, jobs, chunksize=4))
     pd.DataFrame(rows).to_csv(out, index=False)
     print(out.name, len(rows), "rows", flush=True)
@@ -86,9 +86,11 @@ if __name__ == "__main__":
     ap.add_argument("--part", action="append", choices=["expB", "external_images", "robustness", "chapman"])
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--bundle", help="model bundle under artifacts/models (default: model.deployed)")
     a = ap.parse_args()
     cfg = load_config()
-    out_dir = cfg["paths"]["artifacts_dir"] / "validation"
+    bundle = a.bundle or cfg["model"]["deployed"]
+    out_dir = cfg["paths"]["artifacts_dir"] / "validation" / bundle  # one folder per model, so bundles can be compared
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_dir, img_root = cfg["paths"]["metadata_dir"], cfg["datasets"]["ecg_image_db"]["root"]
     inv = pd.read_csv(meta_dir / "image_inventory.csv", dtype={"variant": str})
@@ -108,7 +110,7 @@ if __name__ == "__main__":
             s = imgs[(imgs.subset == "D0") & (imgs.split == "test") & (imgs.label_status == "labelled")]
             jobs = [({"record_id": r.record_id, "ptbxl_ecg_id": int(r.ptbxl_ecg_id), "variant": r.variant, **lab(r)},
                      img_root / r.rel_path, None, 0) for r in s.itertuples()]
-            run(jobs, _image_job, out, a.workers)
+            run(jobs, _image_job, out, a.workers, bundle)
         elif part == "external_images":
             d1 = imgs[(imgs.subset == "D1") & (imgs.label_status == "labelled")]
             recs = sorted(set(d1[d1.split == "test"].record_id))
@@ -117,7 +119,7 @@ if __name__ == "__main__":
             s = d1[d1.record_id.isin(recs) & d1.variant.isin(["01", "04", "06"])]
             jobs = [({"record_id": r.record_id, "variant": r.variant, "split": r.split, **lab(r)}, img_root / r.rel_path, None, 0)
                     for r in s.itertuples()]
-            run(jobs, _image_job, out, a.workers)
+            run(jobs, _image_job, out, a.workers, bundle)
         elif part == "robustness":
             from src.evaluation.image_corruptions import KINDS
             s = imgs[(imgs.subset == "D0") & (imgs.split == "test") & (imgs.label_status == "labelled") & (imgs.variant == "02")]
@@ -128,10 +130,10 @@ if __name__ == "__main__":
                 jobs.append(({**base, "kind": "clean", "severity": 0, "seed": i}, img_root / r.rel_path, "clean", 0))
                 jobs += [({**base, "kind": k, "severity": v, "seed": 1000 * i + 10 * j + v}, img_root / r.rel_path, k, v)
                          for j, k in enumerate(KINDS) for v in (1, 2)]
-            run(jobs, _image_job, out, a.workers)
+            run(jobs, _image_job, out, a.workers, bundle)
         elif part == "chapman":
             t = pd.read_csv(meta_dir / "targets_chapman_shaoxing.csv")
             t = t[t.label_status == "labelled"].sample(6000, random_state=cfg["uncertainty"]["seed"])
             root = cfg["datasets"]["chapman_shaoxing"]["root"]
             jobs = [({"record_id": r.record_id, "dx_codes": r.dx_codes, **lab(r)}, root / r.rel_path) for r in t.itertuples()]
-            run(jobs, _signal_job, out, a.workers)
+            run(jobs, _signal_job, out, a.workers, bundle)

@@ -159,23 +159,30 @@ def extract_features(sig: np.ndarray, fs: float) -> dict:
 
 
 def _features_job(args):
-    from src.data.signal_cache import _load_clean
-    path, fs, duration, band = args
-    return extract_features(_load_clean((path, fs, duration, band))[0], fs)
+    from src.data.wfdb_loader import load_record
+    from src.digitization.lead_detection import printed_view
+    from src.preprocessing.signal_cleaning import clean_ecg
+    path, fs, duration, band, layout = args
+    x, meta = load_record(path)
+    if layout:  # measured on what a printed page of this layout keeps (Experiment B')
+        x = printed_view(x, meta["fs"], meta["lead_names"], layout)
+    return extract_features(clean_ecg(x, meta["fs"], meta["lead_names"], fs, duration, band)[0], fs)
 
 
-def build_ptbxl_features(cfg: dict, index, fs: int = 500, rebuild: bool = False, workers: int = 4):
+def build_ptbxl_features(cfg: dict, index, fs: int = 500, rebuild: bool = False, workers: int = 4,
+                         layout: str | None = None):
     """Feature table for every modelling record of PTB-XL (``index`` from ``build_ptbxl_cache``, rows with
     ``row >= 0``), measured on ``clean_ecg`` output at ``fs``. Cached as ``data/processed/ptbxl_features.csv``.
-    No fitting is involved, so computing it for every split leaks nothing."""
+    No fitting is involved, so computing it for every split leaks nothing. ``layout`` (e.g. "3x4+1"): measure the
+    printed-page version instead, cached as ``ptbxl_features_printed.csv``."""
     import pandas as pd
     from concurrent.futures import ProcessPoolExecutor
-    f = cfg["paths"]["data_dir"] / "processed" / "ptbxl_features.csv"
+    f = cfg["paths"]["data_dir"] / "processed" / f"ptbxl_features{'_printed' if layout else ''}.csv"
     if f.exists() and not rebuild:
         return pd.read_csv(f, keep_default_na=False, na_values=[""]).assign(flags=lambda d: d["flags"].fillna("").astype(str))
     used = index[index.row >= 0]
     pre = cfg["preprocessing"]
-    jobs = [(cfg["datasets"]["ptbxl"]["root"] / p, fs, pre["duration_s"], tuple(pre["bandpass_hz"])) for p in used.filename_hr]
+    jobs = [(cfg["datasets"]["ptbxl"]["root"] / p, fs, pre["duration_s"], tuple(pre["bandpass_hz"]), layout) for p in used.filename_hr]
     with ProcessPoolExecutor(max_workers=workers) as ex:
         rows = list(ex.map(_features_job, jobs, chunksize=64))
     out = pd.DataFrame(rows).assign(ecg_id=used.ecg_id.values)

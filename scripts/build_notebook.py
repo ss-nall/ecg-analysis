@@ -2153,7 +2153,7 @@ display(MV2.set_index("measurement").round(3))
 """, "i2_measurements")
 viz("CNN training recipes vs the Milestone 5 CNN (validation, paired bootstrap)", """
 base_p = val["cnn"]["p"]
-runs2 = {d.name: np.load(d / "preds_val.npz") for d in sorted(V2_DIR.glob("*")) if (d / "summary.json").exists()}
+runs2 = {d.name: np.load(d / "preds_val.npz") for d in sorted(V2_DIR.glob("*")) if (d / "summary.json").exists() and "_print" not in d.name}  # print runs belong to Iteration 3
 ens_members = [k for k in runs2 if k.startswith("cnn_aux_crop")]
 runs2_p = {k: v["p"] for k, v in runs2.items()} | {f"cnn_aux_crop, mean of {len(ens_members)} seeds": np.mean([runs2[k]["p"] for k in ens_members], 0)}
 assert np.allclose(runs2_p[f"cnn_aux_crop, mean of {len(ens_members)} seeds"], hv2["cnn_v2"])
@@ -2351,8 +2351,7 @@ display(XP.round(3))
 """, "i2_explain")
 code("""
 # The deployed model (config model.deployed) reproduces this section's test predictions from raw recordings
-CLM2 = CardioLensModel(cfg)
-assert CLM2.u is not None and cfg["model"]["deployed"] == "uncertainty_v2"
+CLM2 = CardioLensModel(cfg, "uncertainty_v2")   # the iteration-2 bundle (deployed until iteration 3)
 chk = []
 for j in np.random.default_rng(UC["seed"]).choice(len(test["ids_test"]), 10, replace=False):
     eid = int(test["ids_test"][j]); x_raw, meta = load_record(PTB_ROOT / ptb.loc[eid, "filename_hr"])
@@ -2363,7 +2362,7 @@ for j in np.random.default_rng(UC["seed"]).choice(len(test["ids_test"]), 10, rep
     assert (not o["accepted"]) or np.allclose(pr, pct2[j], atol=1e-3)
     assert abs(o["ood_distance"] - d_test2[j]) < 1e-2
 display(pd.DataFrame(chk).set_index("ecg_id"))
-print("CardioLensModel (deployed iteration-2 bundle) reproduces the notebook on raw test recordings.")
+print("CardioLensModel (iteration-2 bundle) reproduces the notebook on raw test recordings.")
 """)
 md("""
 ### Iteration 2: limitations
@@ -2376,6 +2375,130 @@ md("""
 * GPU-trained checkpoints: a CPU retrain from the same code and seed gives slightly different weights and scores.
 * The HYP screening operating point trades specificity for sensitivity; which point to use is a clinical decision,
   not a modelling one.
+""")
+
+# ============================================================ Iteration 3 (printed-page gaps)
+md("""
+## Iteration 3: training with printed-page gaps
+
+Experiment B′ (section 19) showed that most of the loss on ECG images comes from the page layout, not from
+digitisation: a standard 3×4 page prints 2.5 s of 11 leads, and the iteration-2 model, trained on complete 10 s
+recordings, reads the gaps as an infarction pattern. Iteration 3 trains on both forms:
+
+* **CNN** (`cnn_aux_crop_print`, five seeds on a Colab GPU): the iteration-2 recipe, with half of every training batch
+  replaced by the printed-page version of the same records (`printed_copies`: the same gaps, gap filling and band-pass
+  the app applies to a reconstructed page). The best epoch is chosen on full and printed validation records equally.
+* **Feature trees**: trained on measurements of both versions (iteration-2 settings; no re-tuning, because the two
+  versions of a record would fall on both sides of the CV folds).
+* **Blend weight, calibration, thresholds, uncertainty and OOD detector**: refitted on validation rows of both views.
+  The Milestone 5 ResNet and Transformer are no longer uncertainty members (they never saw printed pages).
+
+**Decision rule, fixed before the comparison:** deploy iteration 3 if, on validation, it is clearly better on printed
+pages (paired 95% interval above zero) and loses at most 0.003 macro ROC-AUC on full recordings.
+""")
+code("""
+from src.digitization.lead_detection import printed_copies
+HYB3_DIR, UB3_FILE = MODEL_DIR / "hybrid_v3", MODEL_DIR / "uncertainty_v3" / "uncertainty.joblib"
+if REBUILD_MODELS or not (HYB3_DIR / "summary.json").exists():
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "train_fusion_v2.py"), "--recipe", "cnn_aux_crop_print",
+                    "--printed", "--out", "hybrid_v3"], check=True)
+if REBUILD_MODELS or not UB3_FILE.exists():
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "fit_uncertainty.py"), "--hybrid", "hybrid_v3", "--out", "uncertainty_v3"], check=True)
+hyb3, UB3 = json.loads((HYB3_DIR / "summary.json").read_text()), load_joblib(UB3_FILE)
+hv3 = np.load(HYB3_DIR / "preds_val.npz"); PRV = hv3["printed"]; SEL_V3 = hyb3["selected"]
+assert (hv3["ecg_id"][~PRV] == hv2["ecg_id"]).all() and (hv3["ecg_id"][PRV] == hv2["ecg_id"]).all()
+feats_pr = build_ptbxl_features(cfg, cache_idx, layout="3x4+1")   # measurements of the printed-page versions
+X_pr = tabular(feats_pr, ptb).set_index(feats_pr.ecg_id.values)
+x_val_pr = load_model_splits(cfg, ("val",), printed=True)["x_val_printed"]
+pv2_pr = candidate_proba(SEL_V2, {"cnn_v2": expit(predict_logits(nets2["cnn_v2"], x_val_pr))}, X_pr.loc[hv2["ecg_id"]],
+                         None, HYB2_DIR, hyb2["blend_weight_deep"])
+print("iteration-3 CNN members:", hyb3["cnn_v2_members"], "| blend weight of the CNN:", hyb3["blend_weight_deep"],
+      "| calibration:", UB3["calibration_method"], "| OOD threshold:", round(UB3["ood_threshold"], 1))
+""")
+viz("Iteration 3 vs iteration 2 on validation: full recordings and printed-page versions of the same records", """
+V3 = {"full recordings": (hv2[SEL_V2], hv3[SEL_V3][~PRV]), "printed pages": (pv2_pr, hv3[SEL_V3][PRV])}
+rows, bts = {}, {}
+for view, (p2_, p3_) in V3.items():
+    for name, p_ in (("iteration 2", p2_), ("iteration 3", p3_)):
+        rows[(view, name)] = {**{c: roc_auc_score(y_val[:, k], p_[:, k]) for k, c in enumerate(SUPERCLASSES)},
+                              "macro": roc_auc_score(y_val, p_, average="macro"), "mean p(MI) without MI": p_[y_val[:, 1] == 0, 1].mean()}
+    bts[view] = paired_bootstrap(y_val, p2_, p3_, n=1000, seed=UC["seed"])
+VT = pd.DataFrame(rows).T
+fig, ax = plt.subplots(1, 2, figsize=(15, 3.8), sharey=True)
+for a_, view in zip(ax, V3):
+    VT.loc[view][[*SUPERCLASSES, "macro"]].T.plot.bar(ax=a_, color=[PALETTE[7], PALETTE[0]], width=0.8)
+    a_.set_title(view); a_.set_ylim(0.6, 1); a_.tick_params(axis="x", rotation=0); a_.legend(fontsize=7)
+ax[0].set_ylabel("validation ROC-AUC"); plt.tight_layout(); plt.show()
+display(VT.round(4))
+for view, b in bts.items():
+    print(f"iteration 3 minus iteration 2, {view} (paired bootstrap):"); display(b.round(4))
+I3_PASS = bool(bts["printed pages"].loc["macro", "ci_low"] > 0 and bts["full recordings"].loc["macro", "auc_diff"] >= -0.003)
+print("decision rule met:", I3_PASS, "| deployed model (config):", cfg["model"]["deployed"])
+assert I3_PASS == (cfg["model"]["deployed"] == "uncertainty_v3")
+""", "i3_val")
+code("""
+# ---- test evaluation of iteration 3 (the fifth use of the PTB-XL test fold; every choice above made on validation) ----
+x_test_pr = load_model_splits(cfg, ("test",), printed=True)["x_test_printed"]
+nets3 = {a: load_members([MODEL_DIR / c for c in UB3["checkpoints"][a]]) for a in UB3["checkpoints"]}
+p_test3 = {a: expit(predict_logits(m, test["x_test"])) for a, m in nets3.items()}
+p_test3_pr = {a: expit(predict_logits(m, x_test_pr)) for a, m in nets3.items()}
+F_test_pr = X_pr.loc[test["ids_test"]]
+p_fin3 = candidate_proba(SEL_V3, p_test3, F_test, None, HYB3_DIR, hyb3["blend_weight_deep"])
+np.savez(HYB3_DIR / "preds_test.npz", ecg_id=test["ids_test"], y=y_test, p=p_fin3)
+p_fin3_pr = candidate_proba(SEL_V3, p_test3_pr, F_test_pr, None, HYB3_DIR, hyb3["blend_weight_deep"])
+p_fin2_pr = candidate_proba(SEL_V2, {"cnn_v2": expit(predict_logits(nets2["cnn_v2"], x_test_pr))}, F_test_pr, None, HYB2_DIR, hyb2["blend_weight_deep"])
+pct3, TH3 = apply_calibrators(UB3["calibrators"], p_fin3), UB3["thresholds"]
+members_test3 = [p_test3[a] for a in UB3["checkpoints"]] + [candidate_proba("features", p_test3, F_test, None, HYB3_DIR, {})]
+U3_test = uncertainty_scores(pct3, TH3, members_test3, UB3["uncertainty_ref"])
+ood_net3 = load_model(MODEL_DIR / UB3["ood_model"])[0]
+d_test3 = UB3["ood"].score(embeddings(ood_net3, test["x_test"]))
+""")
+viz("Iteration 3 vs iteration 2 on the PTB-XL test fold: full recordings and printed-page versions", """
+T3 = {}
+for view, cases in {"full recordings": [("iteration 2", p_fin2, UB2), ("iteration 3", p_fin3, UB3)],
+                    "printed pages": [("iteration 2", p_fin2_pr, UB2), ("iteration 3", p_fin3_pr, UB3)]}.items():
+    for name, p_raw, ub in cases:
+        pc_ = apply_calibrators(ub["calibrators"], p_raw)
+        pcls, ov = evaluate_multilabel_model(y_test, pc_, ub["thresholds"])
+        T3[(view, name)] = {"macro ROC-AUC": ov["macro_roc_auc"], "macro F1": ov["macro_f1"], "macro sensitivity": ov["macro_sensitivity"],
+                            "macro specificity": ov["macro_specificity"], "HYP ROC-AUC": roc_auc_score(y_test[:, 4], p_raw[:, 4]),
+                            "MI ROC-AUC": roc_auc_score(y_test[:, 1], p_raw[:, 1]), "mean p(MI) without MI": pc_[y_test[:, 1] == 0, 1].mean()}
+T3 = pd.DataFrame(T3).T
+bt_full, bt_pr = paired_bootstrap(y_test, p_fin2, p_fin3, n=1000, seed=UC["seed"]), paired_bootstrap(y_test, p_fin2_pr, p_fin3_pr, n=1000, seed=UC["seed"])
+fig, ax = plt.subplots(figsize=(11, 3.8))
+T3[["macro ROC-AUC", "macro F1", "HYP ROC-AUC", "MI ROC-AUC"]].T.plot.bar(ax=ax, color=[PALETTE[7], PALETTE[0], PALETTE[3], PALETTE[1]], width=0.8)
+ax.set_ylim(0.5, 1); ax.tick_params(axis="x", rotation=0); ax.legend([" / ".join(i) for i in T3.index], fontsize=7, ncol=2)
+plt.tight_layout(); plt.show()
+display(T3.round(4))
+print("iteration 3 minus iteration 2, full recordings:"); display(bt_full.round(4))
+print("iteration 3 minus iteration 2, printed pages:"); display(bt_pr.round(4))
+""", "i3_test")
+code("""
+# Deployed model from here on (sections 16-20, backend): iteration 3. It reproduces this section from raw recordings.
+CLMD = CardioLensModel(cfg)
+assert cfg["model"]["deployed"] == "uncertainty_v3"
+PD, THD, UD, UDTHR, DD, OODD = pct3, TH3, U3_test[UB3["uncertainty_score"]], UB3["abstain_above"], d_test3, UB3["ood_threshold"]
+chk = []
+for j in np.random.default_rng(UC["seed"]).choice(len(test["ids_test"]), 10, replace=False):
+    eid = int(test["ids_test"][j]); x_raw, meta = load_record(PTB_ROOT / ptb.loc[eid, "filename_hr"])
+    o = CLMD.assess(x_raw, meta["fs"], meta["lead_names"], ptb.age[eid], ptb.sex[eid])
+    pr = np.array(list(o["probabilities"].values())) if o["accepted"] else np.full(5, np.nan)
+    chk.append({"ecg_id": eid, "accepted": o["accepted"], "max |prob diff|": np.nanmax(np.abs(pr - PD[j])) if o["accepted"] else np.nan,
+                "uncertainty diff": abs(o["uncertainty"] - UD[j]), "OOD distance diff": abs(o["ood_distance"] - DD[j])})
+    assert (not o["accepted"]) or np.allclose(pr, PD[j], atol=1e-3)
+    assert abs(o["ood_distance"] - DD[j]) < 1e-2
+display(pd.DataFrame(chk).set_index("ecg_id"))
+print("CardioLensModel (deployed iteration-3 bundle) reproduces the notebook on raw test recordings.")
+""")
+md("""
+### Iteration 3: limitations
+* The PTB-XL test fold has now been used five times. The decision was fixed on validation before this look.
+* Training uses a simulated page (`printed_copies`), not digitised images; it is close to, but not identical with,
+  what the digitiser produces (mean per-record correlation 0.976–0.999 on spot checks). Section 19 measures the effect on
+  real page images.
+* Only the 3×4 + rhythm-strip layout is simulated; other layouts (6×2, 12×1) were not trained on.
+* Uncertainty now compares the CNN ensemble with the feature trees only (two members), a weaker disagreement signal
+  than the four members of iteration 2.
 """)
 
 # ============================================================ Section 16
@@ -2398,14 +2521,14 @@ display(pd.DataFrame({c: {"shown as": i["title"], "what it does not mean": i["no
 display(pd.DataFrame([{"measurement": m[1], "key": m[0], "low": m[3], "high": m[4], "unit": m[2], "source": m[7]} for m in MEASUREMENTS]))
 # the deployed model's outputs on the test fold, in the same structure assess() returns
 ft_test = feats.set_index("ecg_id").loc[test["ids_test"]].reset_index()   # `ft` was reused for training rows above
-gate_test2 = quality_gate(qt, ft_test, d_test2, OOD2, QRULES, UC["min_qrs_amplitude_mv"])
+gate_test2 = quality_gate(qt, ft_test, DD, OODD, QRULES, UC["min_qrs_amplitude_mv"])
 meas_test = feats.set_index("ecg_id").loc[test["ids_test"]]
 def assessed(j):
     acc = bool(gate_test2.accepted[j])
     return {"accepted": acc, "reject_reasons": [r for r in gate_test2.reject_reasons[j].split(";") if r],
-            "probabilities": dict(zip(SUPERCLASSES, pct2[j].round(4))) if acc else None,
-            "positive": dict(zip(SUPERCLASSES, pct2[j] >= TH2)) if acc else None, "thresholds": dict(zip(SUPERCLASSES, TH2)),
-            "abstain": acc and U2_test[U2SEL][j] > U2THR, "uncertainty": float(U2_test[U2SEL][j]),
+            "probabilities": dict(zip(SUPERCLASSES, PD[j].round(4))) if acc else None,
+            "positive": dict(zip(SUPERCLASSES, PD[j] >= THD)) if acc else None, "thresholds": dict(zip(SUPERCLASSES, THD)),
+            "abstain": acc and UD[j] > UDTHR, "uncertainty": float(UD[j]),
             "measurements": meas_test.iloc[j].to_dict()}
 A_test = [assessed(j) for j in range(len(y_test))]
 I_test = [interpret(a, ptb.sex[int(e)]) for a, e in zip(A_test, test["ids_test"])]
@@ -2499,7 +2622,7 @@ age_ = None if ptb.age[eid] > 120 else int(ptb.age[eid])   # PTB-XL codes ages o
 runs = {}
 for var, kind in [("02", "machine render"), ("04", "colour scan"), ("06", "phone photo")]:
     path = next((img_root / "D0" / demo.record_id).glob(f"{demo.record_id}_{var}.*"))
-    runs[kind] = analyze_image(path, CLM2, symptoms=[], age=age_, sex=ptb.sex[eid])
+    runs[kind] = analyze_image(path, CLMD, symptoms=[], age=age_, sex=ptb.sex[eid])
 print(f"record {demo.record_id} (PTB-XL {eid}); labels:", [c for c in SUPERCLASSES if demo[c] == 1])
 display(pd.DataFrame({k: {s["stage"]: f"{s['status']} ({s.get('seconds', '-')} s)" for s in r["stages"]} | {"result": r["status"]}
                       for k, r in runs.items()}))
@@ -2523,7 +2646,7 @@ for r_, lead in enumerate(["II", "V2"]):
             ax.plot(t, r["digitization"]["signal"][:, li], lw=0.8, color=col, alpha=0.85, label=kind)
     ax.set_ylabel(f"{lead} (mV)"); ax.legend(fontsize=7, ncol=4, loc="upper right")
 ax.set_xlabel("time (s)"); plt.tight_layout(); plt.show()
-rows = {"original signal (notebook, Experiment A)": dict(zip(SUPERCLASSES, pct2[jt].round(3)))}
+rows = {"original signal (notebook, Experiment A)": dict(zip(SUPERCLASSES, PD[jt].round(3)))}
 for kind, r in runs.items():
     a = r["assessment"]
     rows[kind] = (a["probabilities"] if a and a["accepted"] else {c: np.nan for c in SUPERCLASSES}) | \
@@ -2555,9 +2678,11 @@ md("""
 > *How reliably can multiple cardiac abnormalities be identified from real-world ECG images using image-to-signal
 > reconstruction and uncertainty-aware deep learning?*
 
-All runs below score the **deployed iteration-2 model** through the same code the backend uses
-(`scripts/run_validation.py`, results cached in `artifacts/validation/`); nothing is trained or tuned on these data,
-except the Experiment C image model, which is trained on training-split pages only.
+All runs below score the **deployed model (iteration 3)** through the same code the backend uses
+(`scripts/run_validation.py`, results cached in `artifacts/validation/<bundle>/`). The same runs for the iteration-2
+model, which was deployed when this section was first written, are shown alongside: Experiment B′ below found its
+printed-layout weakness, which iteration 3 addresses. Nothing is trained or tuned on these data, except the
+Experiment C image model, which is trained on training-split pages only.
 
 | Experiment | Data | What is compared |
 |---|---|---|
@@ -2577,7 +2702,7 @@ confirmed negative: each class is scored as *records labelled with the class* ve
 variants of an ECG are on the same side; Experiment C trains on training-split pages only.
 """)
 code("""
-VAL_DIR = ART / "validation"
+VAL_DIR = ART / "validation" / cfg["model"]["deployed"]
 need = [VAL_DIR / f"{p}.csv" for p in ("expB", "external_images", "robustness", "chapman")]
 if REBUILD_MODELS or not all(p.exists() for p in need):
     subprocess.run([sys.executable, str(ROOT / "scripts" / "run_validation.py")], check=True)
@@ -2585,6 +2710,11 @@ IMG_DIR = MODEL_DIR / "image_cnn"
 if REBUILD_MODELS or not (IMG_DIR / "preds_test.npz").exists():
     subprocess.run([sys.executable, str(ROOT / "scripts" / "train_image_model.py")], check=True)
 EB = pd.read_csv(VAL_DIR / "expB.csv", dtype={"variant": str}); EX = pd.read_csv(VAL_DIR / "external_images.csv", dtype={"variant": str})
+VAL2 = ART / "validation" / "uncertainty_v2"   # iteration-2 model, same runs (scripts/run_validation.py --bundle uncertainty_v2)
+if REBUILD_MODELS or not all((VAL2 / f"{p}.csv").exists() for p in ("expB", "external_images", "robustness", "chapman")):
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "run_validation.py"), "--bundle", "uncertainty_v2"], check=True)
+EB2, EX2 = pd.read_csv(VAL2 / "expB.csv", dtype={"variant": str}), pd.read_csv(VAL2 / "external_images.csv", dtype={"variant": str})
+RB2, CH2 = pd.read_csv(VAL2 / "robustness.csv"), pd.read_csv(VAL2 / "chapman.csv")
 RB = pd.read_csv(VAL_DIR / "robustness.csv"); CH = pd.read_csv(VAL_DIR / "chapman.csv")
 PC = [f"p_{c}" for c in SUPERCLASSES]
 VARIANT_NAME = {"01": "PDF render", "02": "PNG render", "15": "PNG render, green grid", "14": "PDF, green grid", "04": "colour scan",
@@ -2612,17 +2742,20 @@ for v, g in EB.groupby("variant"):
     acc = g[g.status == "complete"]
     j = test_pos.loc[acc.ptbxl_ecg_id].values
     yb = acc[SUPERCLASSES].values
+    g2 = EB2[EB2.variant == v]; acc2 = g2[g2.status == "complete"]
     rows.append({"variant": v, "capture": VARIANT_NAME.get(v, v), "pages": len(g), "digitised (grid + layout)": (g.dig_status == "ok").mean(),
+                 "assessed, iteration 2": (g2.status == "complete").mean(),
+                 "macro AUC, B (iteration 2)": macro_auc_safe(acc2[SUPERCLASSES].values, acc2[PC].values) if len(acc2) >= 30 else np.nan,
                  "assessed (passed gate)": (g.status == "complete").mean(), "abstained (of assessed)": acc.abstain.mean() if len(acc) else np.nan,
                  "macro AUC, B (reconstructed)": macro_auc_safe(yb, acc[PC].values) if len(acc) >= 30 else np.nan,
-                 "macro AUC, A (original, same records)": macro_auc_safe(yb, pct2[j]) if len(acc) >= 30 else np.nan})
+                 "macro AUC, A (original, same records)": macro_auc_safe(yb, PD[j]) if len(acc) >= 30 else np.nan})
 AB = pd.DataFrame(rows).set_index("variant").sort_values("assessed (passed gate)", ascending=False)
 acc_all = EB[EB.status == "complete"]; j_all = test_pos.loc[acc_all.ptbxl_ecg_id].values
-bt_ab = paired_bootstrap(acc_all[SUPERCLASSES].values, pct2[j_all], acc_all[PC].values, n=500, seed=UC["seed"])
+bt_ab = paired_bootstrap(acc_all[SUPERCLASSES].values, PD[j_all], acc_all[PC].values, n=500, seed=UC["seed"])
 fig, ax = plt.subplots(1, 2, figsize=(17, 4.2))
 AB[["digitised (grid + layout)", "assessed (passed gate)"]].set_index(AB.capture).plot.barh(ax=ax[0], color=[PALETTE[7], PALETTE[0]])
 ax[0].invert_yaxis(); ax[0].set_xlim(0, 1); ax[0].set_title("share of pages processed"); ax[0].legend(fontsize=7)
-AB[["macro AUC, A (original, same records)", "macro AUC, B (reconstructed)"]].set_index(AB.capture).plot.barh(ax=ax[1], color=["black", PALETTE[1]])
+AB[["macro AUC, A (original, same records)", "macro AUC, B (iteration 2)", "macro AUC, B (reconstructed)"]].set_index(AB.capture).plot.barh(ax=ax[1], color=["black", PALETTE[7], PALETTE[1]])
 ax[1].invert_yaxis(); ax[1].set_xlim(0.5, 1); ax[1].set_title("macro ROC-AUC on assessed pages (variants with >= 30)"); ax[1].legend(fontsize=7)
 plt.tight_layout(); plt.show()
 display(AB.round(3))
@@ -2630,9 +2763,10 @@ print("all assessed pages pooled: B minus A per class (paired bootstrap):"); dis
 """, "m19_ab")
 md("""
 **Experiment B′: what the page layout alone costs.** A standard 3×4 page prints each lead for 2.5 s (only lead II
-has a 10 s rhythm strip), while the model was trained on complete 10 s recordings. Scoring the *original* signals of
-the same records cut to exactly what such a page shows (`printed_view`, no digitisation error at all) separates the
-two causes of the A → B drop: missing signal versus reconstruction error.
+has a 10 s rhythm strip). Scoring the *original* signals of the same records cut to exactly what such a page shows
+(`printed_view`, no digitisation error at all) separates the two causes of the A → B drop: missing signal versus
+reconstruction error. Run first on the iteration-2 model (trained on complete 10 s recordings only), this experiment
+is what led to iteration 3; both models are shown.
 """)
 viz("Experiment B′: original signals, full vs cut to the printed 3×4 layout", """
 from src.digitization.lead_detection import printed_view
@@ -2641,22 +2775,27 @@ for e in sorted(set(EB.ptbxl_ecg_id.astype(int))):
     x, h = load_record(PTB_ROOT / ptb.loc[e, "filename_hr"])
     ag = None if ptb.age[e] > 120 else ptb.age[e]
     for view, xv in (("full 10 s", x), ("printed layout", printed_view(x, 500.0, LEADS12))):
-        a = CLM2.assess(xv, 500.0, LEADS12, ag, ptb.sex[e])
-        rows.append({"ptbxl_ecg_id": e, "view": view, "accepted": a["accepted"], **{f"p_{c}": (a["probabilities"] or {}).get(c, np.nan) for c in SUPERCLASSES}})
+        for model_name, mdl in (("iteration 2", CLM2), ("iteration 3", CLMD)):
+            a = mdl.assess(xv, 500.0, LEADS12, ag, ptb.sex[e])
+            rows.append({"ptbxl_ecg_id": e, "view": f"{model_name}: {view}", "accepted": a["accepted"],
+                         **{f"p_{c}": (a["probabilities"] or {}).get(c, np.nan) for c in SUPERCLASSES}})
 LV = pd.DataFrame(rows)
 ok = LV.groupby("ptbxl_ecg_id").accepted.all(); ok = ok[ok].index
 yl = EB.drop_duplicates("ptbxl_ecg_id").set_index("ptbxl_ecg_id").loc[ok, SUPERCLASSES].values
-b_acc = EB[(EB.status == "complete") & EB.ptbxl_ecg_id.isin(ok)]
 res = {}
 for view, g in LV[LV.ptbxl_ecg_id.isin(ok)].groupby("view"):
     pv = g.set_index("ptbxl_ecg_id").loc[ok, PC].values
     res[view] = {**{c: roc_auc_score(yl[:, k], pv[:, k]) for k, c in enumerate(SUPERCLASSES)}, "macro": macro_auc_safe(yl, pv),
                  "mean p(MI) without MI label": pv[yl[:, 1] == 0, 1].mean()}
-res["reconstructed pages (B)"] = {**{c: roc_auc_score(b_acc[c], b_acc[f"p_{c}"]) for c in SUPERCLASSES}, "macro": macro_auc_safe(b_acc[SUPERCLASSES].values, b_acc[PC].values),
-                                  "mean p(MI) without MI label": b_acc.p_MI[b_acc.MI == 0].mean()}
+for model_name, eb in (("iteration 2", EB2), ("iteration 3", EB)):
+    b_acc = eb[(eb.status == "complete") & eb.ptbxl_ecg_id.isin(ok)]
+    res[f"{model_name}: reconstructed pages (B)"] = {**{c: roc_auc_score(b_acc[c], b_acc[f"p_{c}"]) for c in SUPERCLASSES},
+                                                     "macro": macro_auc_safe(b_acc[SUPERCLASSES].values, b_acc[PC].values),
+                                                     "mean p(MI) without MI label": b_acc.p_MI[b_acc.MI == 0].mean()}
 LB = pd.DataFrame(res).T[["NORM", "MI", "STTC", "CD", "HYP", "macro", "mean p(MI) without MI label"]]
 fig, ax = plt.subplots(figsize=(11, 3.8))
-LB[["NORM", "MI", "STTC", "CD", "HYP", "macro"]].T.plot.bar(ax=ax, color=["black", PALETTE[3], PALETTE[1]], width=0.8)
+LB = LB.loc[sorted(LB.index, key=lambda i: (i.split(":")[1], i))]
+LB[["NORM", "MI", "STTC", "CD", "HYP", "macro"]].T.plot.bar(ax=ax, color=["#999999", "black", PALETTE[7], PALETTE[3], PALETTE[4], PALETTE[1]], width=0.85)
 ax.set_ylim(0.5, 1); ax.set_ylabel("ROC-AUC"); ax.tick_params(axis="x", rotation=0); ax.legend(fontsize=7)
 plt.tight_layout(); plt.show()
 print(f"records accepted in both views: {len(ok)} of {LV.ptbxl_ecg_id.nunique()}"); display(LB.round(3))
@@ -2692,7 +2831,7 @@ for (k, s), g in RB[RB.kind != "clean"].groupby(["kind", "severity"]):
     pc_, pd_ = clean.loc[both, PC].values, g.loc[both, PC].values
     rows.append({"degradation": k, "severity": s, "assessed": (g.status == "complete").mean(), "digitised": (g.dig_status == "ok").mean(),
                  "mean |Δp| vs clean": np.abs(pd_ - pc_).mean() if len(both) else np.nan,
-                 "decisions unchanged vs clean": ((pd_ >= TH2) == (pc_ >= TH2)).all(1).mean() if len(both) else np.nan,
+                 "decisions unchanged vs clean": ((pd_ >= THD) == (pc_ >= THD)).all(1).mean() if len(both) else np.nan,
                  "top reject reason": g.reject_reasons.dropna().str.split(";").explode().value_counts().index[0] if g.reject_reasons.notna().any() else
                                       (g.dig_status[g.dig_status != "ok"].value_counts().index[0] if (g.dig_status != "ok").any() else "")})
 RD = pd.DataFrame(rows)
@@ -2707,17 +2846,17 @@ display(RD.set_index(["degradation", "severity"]).round(3))
 """, "m19_d")
 viz("External validation: Chapman-Shaoxing signals and D1 (Emory) pages vs the PTB-XL test fold", """
 ok_ch = CH[CH.accepted]
-EXT = {"PTB-XL test (signals)": vs_normal(y_test[gate_test2.accepted.values], pct2[gate_test2.accepted.values]),
+EXT = {"PTB-XL test (signals)": vs_normal(y_test[gate_test2.accepted.values], PD[gate_test2.accepted.values]),
        "Chapman-Shaoxing (signals)": vs_normal(ok_ch[SUPERCLASSES].values, ok_ch[PC].values)}
 for v in ["01", "04", "06"]:
     g = EX[(EX.variant == v) & (EX.status == "complete")]
     EXT[f"D1 Emory: {VARIANT_NAME[v]}"] = vs_normal(g[SUPERCLASSES].values, g[PC].values)
 EXT = pd.DataFrame(EXT).T
-cov = {"PTB-XL test (signals)": (gate_test2.accepted.mean(), (U2_test[U2SEL][gate_test2.accepted.values] > U2THR).mean(), (d_test2 > OOD2).mean()),
-       "Chapman-Shaoxing (signals)": (CH.accepted.mean(), ok_ch.abstain.mean(), (CH.ood_distance > OOD2).mean())}
+cov = {"PTB-XL test (signals)": (gate_test2.accepted.mean(), (UD[gate_test2.accepted.values] > UDTHR).mean(), (DD > OODD).mean()),
+       "Chapman-Shaoxing (signals)": (CH.accepted.mean(), ok_ch.abstain.mean(), (CH.ood_distance > OODD).mean())}
 for v in ["01", "04", "06"]:
     g = EX[EX.variant == v]; a_ = g[g.status == "complete"]
-    cov[f"D1 Emory: {VARIANT_NAME[v]}"] = ((g.status == "complete").mean(), a_.abstain.mean(), (g.ood_distance > OOD2).mean())
+    cov[f"D1 Emory: {VARIANT_NAME[v]}"] = ((g.status == "complete").mean(), a_.abstain.mean(), (g.ood_distance > OODD).mean())
 EXT[["assessed", "abstained (of assessed)", "OOD flagged"]] = pd.DataFrame(cov, index=["a", "b", "c"]).T.values
 EXT["records"] = [len(y_test), len(CH)] + [int((EX.variant == v).sum()) for v in ["01", "04", "06"]]
 fig, ax = plt.subplots(1, 2, figsize=(17, 4))
@@ -2738,11 +2877,11 @@ def known_errors(df, probs, th):
     wrong = ((probs >= th) != (y == 1)) & known
     return wrong.sum(1) / np.maximum(known.sum(1), 1), known.any(1)
 rows = []
-sets = {"PTB-XL test": (pd.DataFrame(y_test[gate_test2.accepted.values], columns=SUPERCLASSES).assign(abstain=(U2_test[U2SEL] > U2THR)[gate_test2.accepted.values]), pct2[gate_test2.accepted.values]),
+sets = {"PTB-XL test": (pd.DataFrame(y_test[gate_test2.accepted.values], columns=SUPERCLASSES).assign(abstain=(UD > UDTHR)[gate_test2.accepted.values]), PD[gate_test2.accepted.values]),
         "Exp. B pages": (EB[EB.status == "complete"], EB[EB.status == "complete"][PC].values),
         "Chapman-Shaoxing": (ok_ch, ok_ch[PC].values), "D1 Emory pages": (EX[EX.status == "complete"], EX[EX.status == "complete"][PC].values)}
 for name, (df, pr) in sets.items():
-    e, k_ = known_errors(df, pr, TH2); ab = df.abstain.values.astype(bool)
+    e, k_ = known_errors(df, pr, THD); ab = df.abstain.values.astype(bool)
     rows.append({"set": name, "assessed records": len(df), "abstained": ab.mean(), "error, answered": e[~ab & k_].mean(), "error, abstained": e[ab & k_].mean(),
                  })
 ER = pd.DataFrame(rows).set_index("set")
@@ -2755,6 +2894,28 @@ ER[["error, answered", "error, abstained"]].plot.barh(ax=ax[1], color=[PALETTE[0
 plt.tight_layout(); plt.show()
 display(ER.round(3)); display(pd.Series(rej, name="not assessed").round(3).to_frame())
 """, "m19_e")
+viz("Iteration 2 vs iteration 3 on every evaluation set (same pages and records)", """
+def pooled(df):
+    a_ = df[df.status == "complete"]
+    return a_, (df.status == "complete").mean()
+cmp = {}
+for model_name, eb, ex, ch, rb in (("iteration 2", EB2, EX2, CH2, RB2), ("iteration 3", EB, EX, CH, RB)):
+    a_, cov = pooled(eb)
+    cmp[(model_name, "D0 test pages: macro AUC")] = macro_auc_safe(a_[SUPERCLASSES].values, a_[PC].values)
+    cmp[(model_name, "D0 test pages: assessed")] = cov
+    a_, cov = pooled(ex)
+    cmp[(model_name, "D1 Emory pages: class vs normal, mean")] = np.nanmean([v for k, v in vs_normal(a_[SUPERCLASSES].values, a_[PC].values).items() if k in ("MI", "STTC", "CD", "HYP")])
+    cmp[(model_name, "D1 Emory pages: assessed")] = cov
+    ok_ = ch[ch.accepted]
+    cmp[(model_name, "Chapman signals: class vs normal, mean")] = np.nanmean([v for k, v in vs_normal(ok_[SUPERCLASSES].values, ok_[PC].values).items() if k in ("MI", "STTC", "CD", "HYP")])
+    cmp[(model_name, "Chapman signals: assessed")] = ch.accepted.mean()
+    cmp[(model_name, "D0 renders, strong degradations: assessed")] = (rb[rb.severity == 2].status == "complete").mean()
+CMP = pd.Series(cmp).unstack(0)
+fig, ax = plt.subplots(figsize=(11, 4))
+CMP.plot.barh(ax=ax, color=[PALETTE[7], PALETTE[0]]); ax.invert_yaxis(); ax.set_xlim(0, 1); ax.legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(CMP.round(3))
+""", "m19_v2v3")
 code("""
 # Failure analysis and cardiologist review packet (docs/review_packet/): the cases a clinician should see first
 RP = ROOT / "docs" / "review_packet"; RP.mkdir(parents=True, exist_ok=True)
@@ -2764,11 +2925,11 @@ for j in range(len(y_test)):
     if not acc_m[j]:
         kind = "rejected by quality gate"
     else:
-        fn = [c for k, c in enumerate(SUPERCLASSES) if y_test[j, k] == 1 and pct2[j, k] < TH2[k] and c != "NORM"]
-        fp = [c for k, c in enumerate(SUPERCLASSES) if y_test[j, k] == 0 and pct2[j, k] >= TH2[k] and c != "NORM"]
+        fn = [c for k, c in enumerate(SUPERCLASSES) if y_test[j, k] == 1 and PD[j, k] < THD[k] and c != "NORM"]
+        fp = [c for k, c in enumerate(SUPERCLASSES) if y_test[j, k] == 0 and PD[j, k] >= THD[k] and c != "NORM"]
         kind = "false negative: " + ",".join(fn) if fn else ("false positive: " + ",".join(fp) if fp else ("abstained" if A_test[j]["abstain"] else "correct"))
     rows.append({"ptbxl_ecg_id": int(test["ids_test"][j]), "case_type": kind, "labels": ",".join(c for k, c in enumerate(SUPERCLASSES) if y_test[j, k]),
-                 **{f"p_{c}": round(float(pct2[j, k]), 3) for k, c in enumerate(SUPERCLASSES)}, "uncertainty": round(float(U2_test[U2SEL][j]), 3),
+                 **{f"p_{c}": round(float(PD[j, k]), 3) for k, c in enumerate(SUPERCLASSES)}, "uncertainty": round(float(UD[j]), 3),
                  "reject_reasons": gate_test2.reject_reasons[j], "headline_shown": I_test[j]["headline"],
                  "urgency_no_symptoms": U_levels[j], "reviewer_agrees_with_label": "", "reviewer_agrees_with_output": "", "reviewer_comment": ""})
 CASES = pd.DataFrame(rows)
@@ -2791,9 +2952,12 @@ The tables below are assembled from the results computed above (nothing is re-es
 follows the tables.
 """)
 code("""
+tD_, oD_ = evaluate_multilabel_model(y_test, PD, THD)   # deployed model (iteration 3)
 final = pd.DataFrame({
-    "PTB-XL test, original signals (A)": {"macro ROC-AUC": o2_["macro_roc_auc"], "macro F1": o2_["macro_f1"], "HYP sensitivity": t2_.sensitivity["HYP"],
+    "PTB-XL test, original signals (A)": {"macro ROC-AUC": oD_["macro_roc_auc"], "macro F1": oD_["macro_f1"], "HYP sensitivity": tD_.sensitivity["HYP"],
                                           "assessed": gate_test2.accepted.mean()},
+    "PTB-XL test, printed-page versions (B′ on the full test fold)": {"macro ROC-AUC": T3.loc[("printed pages", "iteration 3"), "macro ROC-AUC"],
+                                                                     "macro F1": T3.loc[("printed pages", "iteration 3"), "macro F1"]},
     "D0 pages, reconstructed (B), pooled": {"macro ROC-AUC": macro_auc_safe(acc_all[SUPERCLASSES].values, acc_all[PC].values),
                                             "assessed": (EB.status == "complete").mean()},
     "D0 pages, direct image CNN (C), pooled": {"macro ROC-AUC": macro_auc_safe(C[SUPERCLASSES].values, C[[f"c_{c}" for c in SUPERCLASSES]].values), "assessed": 1.0},
@@ -2814,6 +2978,7 @@ md("## Iteration 2 summary\n\n" + OBS.get("summary_i2", "_(pending)_"))
 md("## Milestone 7 summary\n\n" + OBS.get("summary_m7", "_(pending)_"))
 md("## Milestone 8 summary\n\n" + OBS.get("summary_m8", "_(pending)_"))
 md("## Milestone 9 summary\n\n" + OBS.get("summary_m9", "_(pending)_"))
+md("## Iteration 3 summary\n\n" + OBS.get("summary_i3", "_(pending)_"))
 
 nb = new_notebook(cells=cells, metadata={
     "kernelspec": {"name": "python3", "display_name": "Python 3 (ipykernel)", "language": "python"},
@@ -2827,5 +2992,12 @@ if "--execute" in sys.argv:
         for o in c.get("outputs", []):
             if "text" in o:
                 o["text"] = o["text"].replace(home, "~").replace(home.replace("\\", "/"), "~")
+elif "--keep-outputs" in sys.argv:  # text-only rebuild: reuse outputs of code cells whose source is unchanged
+    old = {c.source: c for c in nbformat.read(out, as_version=4).cells if c.cell_type == "code"}
+    missing = [c for c in nb.cells if c.cell_type == "code" and c.source not in old]
+    assert not missing, f"{len(missing)} code cells changed: run with --execute"
+    for c in nb.cells:
+        if c.cell_type == "code":
+            c.outputs, c.execution_count = old[c.source].outputs, old[c.source].execution_count
 nbformat.write(nb, out)
 print("wrote", out, len(cells), "cells")

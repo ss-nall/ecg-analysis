@@ -25,10 +25,11 @@ The notebook only **imports** from `src/`; it never re-implements pipeline logic
 | 4. Image-to-signal reconstruction (calibration, mV/s signal, reference comparison) | ✅ done (section 9) |
 | 5. Feature extraction; multi-label models: CNN, ResNet, Transformer; tuning, thresholds, evaluation | ✅ done (sections 10–13) |
 | 6. Explainability (Integrated Gradients) and uncertainty: calibration, OOD, quality gate, selective prediction | ✅ done (sections 14–15) |
-| Iteration 2 (revisits 5–6): v2 measurements, GPU-trained CNN ensemble, refitted fusion and uncertainty | ✅ done; deployed (`model.deployed = "uncertainty_v2"`) |
+| Iteration 2 (revisits 5–6): v2 measurements, GPU-trained CNN ensemble, refitted fusion and uncertainty | ✅ done; superseded by iteration 3 |
 | 7. Clinical interpretation and urgency rules | ✅ done (sections 16–17); **working assumptions, no cardiologist review yet** |
 | 8. Pipeline, FastAPI backend, React frontend | ✅ done (section 18; API = notebook, checked) |
 | 9. Validation: experiments A–E, external data, failure analysis, docs | ✅ done (sections 19–20, `docs/`); clinician review pending |
+| Iteration 3: training with printed-page gaps (fix for the main Milestone 9 finding) | ✅ done; deployed (`model.deployed = "uncertainty_v3"`) |
 | 10. Deployment | not started |
 
 ## Setup
@@ -223,7 +224,7 @@ Limitations:
 
 ## Iteration 2 results (test fold, single evaluation)
 
-| | Milestone 6 | Iteration 2 (deployed) |
+| | Milestone 6 | Iteration 2 |
 |---|---|---|
 | Macro ROC-AUC | 0.9327 | **0.9362** |
 | Macro PR-AUC | 0.818 | **0.828** |
@@ -232,7 +233,7 @@ Limitations:
 | HYP sensitivity (F1 threshold / screening threshold) | 0.637 | 0.649 / 0.821 |
 
 Paired bootstrap: NORM and MI improve with intervals above zero; HYP improves in 97 % of resamples; STTC and CD are
-unchanged. All choices were made on validation. The PTB-XL test fold has now been used four times across the project.
+unchanged. All choices were made on validation. The PTB-XL test fold had then been used four times across the project.
 
 ## Clinical interpretation and urgency (Milestone 7)
 
@@ -258,18 +259,37 @@ python scripts/run_validation.py      # experiments B, D and external data on th
 python scripts/train_image_model.py   # experiment C image CNN (~2.5 h CPU; resumes after interruption)
 ```
 
-| Data | Input | Result |
-|---|---|---|
-| PTB-XL test (2,158) | original signals | macro AUC 0.936 |
-| Chapman-Shaoxing (6,000, China) | signals | class vs normal AUC: MI 0.99 (34 cases), STTC 0.95, CD 0.93, HYP 1.00 |
-| ECG-Image-Database D0 test pages | reconstructed signals | macro AUC 0.75 pooled; 43 % of pages assessed |
-| same records | original signals cut to the printed 3×4 layout | macro AUC 0.80 (full 10 s: 0.95) |
-| D0 test pages | direct image CNN | macro AUC 0.84, all pages |
-| Emory D1 pages (USA) | reconstructed signals | CD 0.94, STTC 0.86, MI 0.71–0.75, HYP 0.62–0.67 |
+| Data | Input | Iteration 2 | Iteration 3 (deployed) |
+|---|---|---|---|
+| PTB-XL test (2,158) | original signals | macro AUC 0.936 | 0.936 |
+| PTB-XL test (2,158) | signals cut to the printed 3×4 layout | 0.801 | 0.925 |
+| Chapman-Shaoxing (6,000, China) | signals | class vs normal mean 0.966; 91 % assessed | 0.968 (MI 0.99, STTC 0.95, CD 0.94, HYP 1.00); 89 % assessed |
+| ECG-Image-Database D0 test pages | reconstructed signals | macro AUC 0.752 pooled | 0.857 (43 % of pages assessed) |
+| D0 test pages | direct image CNN (separate model) | 0.84, all pages | – |
+| Emory D1 pages (USA) | reconstructed signals | class vs normal mean 0.771 | 0.884 (62 % assessed) |
 
-**Main limitation found:** printed pages show 2.5 s of most leads; the model, trained on 10 s recordings, reads the
-gaps as an infarction pattern (mean MI probability on non-MI records 0.10 → 0.80). Image results are research-only
-until the model is retrained with the printed layout (`printed_view`) and re-validated. Full report:
+**Main limitation found, then fixed:** printed pages show 2.5 s of most leads; the iteration-2 model, trained on 10 s
+recordings, read the gaps as an infarction pattern (mean MI probability on non-MI records 0.10 → 0.80). Iteration 3
+removes this (below). Image input is still less accurate than signals (digitisation error, many photos unreadable), so
+image results remain research-only. Full report:
 `docs/validation_report.md`; model card: `docs/model_card.md`; intended use: `docs/intended_use.md`; review packet
 for a cardiologist: `docs/review_packet/`.
 
+## Iteration 3: training with printed-page gaps
+
+Each training batch replaces half its records with the same signals cut to the 3×4 + rhythm-strip page layout
+(`printed_copies`, `printed_p = 0.5`); five CNN seeds were trained on Colab (`notebooks/colab_training.ipynb`), then
+fusion, calibration, uncertainty and the OOD detector were refitted on full and printed views:
+
+```bash
+python scripts/train_fusion_v2.py --recipe cnn_aux_crop_print --printed --out hybrid_v3
+python scripts/fit_uncertainty.py --hybrid hybrid_v3 --out uncertainty_v3
+python scripts/run_validation.py          # writes artifacts/validation/uncertainty_v3/
+```
+
+The switch rule was fixed before training: deploy only if, on validation, the printed-page gain has a paired 95 % CI
+above zero and full recordings lose at most 0.003 macro AUC. Result: printed 0.817 → 0.929 (CI of the gain +0.102 to
++0.123), full 0.9411 → 0.9398, so `uncertainty_v3` is deployed. On the test fold (fifth look) full recordings are
+unchanged (0.9362 → 0.9360) and printed versions rise from 0.801 to 0.925; real page images improve as in the table
+above. Costs: slightly lower HYP on full recordings (−0.005), more Chapman records flagged out of distribution.
+Notebook section "Iteration 3"; details in `docs/validation_report.md` and `docs/model_card.md`.

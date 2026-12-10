@@ -1,6 +1,6 @@
 """Fit and save the Milestone 6 uncertainty layer for the final model (train / validation only).
 
-Usage: python scripts/fit_uncertainty.py [--hybrid hybrid_v2 --out uncertainty_v2]
+Usage: python scripts/fit_uncertainty.py [--hybrid hybrid_v2 --out uncertainty_v2]   (iteration 3: hybrid_v3 / uncertainty_v3)
 Needs the Milestone 5 checkpoints and the improvement round (scripts/train_models.py, scripts/train_hybrid.py), or for
 iteration 2 scripts/train_fusion_v2.py (its summary.json names the checkpoints and the OOD network).
 Writes artifacts/models/<out>/uncertainty.joblib (calibrators, recalibrated thresholds, OOD detector and
@@ -63,10 +63,16 @@ if __name__ == "__main__":
     cnn, _ = load_model(art / "models" / summary.get("ood_model", "cnn/best.pt"))  # OOD on this network's embedding
     tr = idx[(idx.row >= 0) & (idx.split == "train")].row.values
     sub = np.sort(np.random.default_rng(uc["seed"]).choice(tr, 5000, replace=False))  # memory: 5,000 training records
-    ood = MahalanobisOOD().fit(embeddings(cnn, to_input(np.asarray(sig[sub]), stats)))
     va = idx[(idx.row >= 0) & (idx.split == "val")]
-    assert (va.ecg_id.values == hv["ecg_id"]).all()
-    ood_thr = ood.set_threshold(embeddings(cnn, to_input(np.asarray(sig[va.row.values]), stats)), uc["ood_quantile"])
+    assert (va.ecg_id.values == hv["ecg_id"][:len(va)]).all()
+    views = [lambda s: s]
+    if summary.get("printed_layout"):  # fitted on both views: a printed page is not out of distribution as such
+        from src.digitization.lead_detection import printed_copies
+        views.append(lambda s: printed_copies(s, cfg["model"]["input_fs"], tuple(cfg["preprocessing"]["bandpass_hz"]),
+                                              summary["printed_layout"]))
+    emb = lambda rows: np.vstack([embeddings(cnn, to_input(v(np.asarray(sig[rows])), stats)) for v in views])
+    ood = MahalanobisOOD().fit(emb(sub))
+    ood_thr = ood.set_threshold(emb(va.row.values), uc["ood_quantile"])
 
     out = art / "models" / a.out
     out.mkdir(parents=True, exist_ok=True)
