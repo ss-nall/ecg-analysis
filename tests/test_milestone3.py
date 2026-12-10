@@ -102,3 +102,13 @@ def test_trace_keeps_spike_peak():
 def test_load_image_rejects_missing(tmp_path):
     with pytest.raises(ValueError):
         load_image(tmp_path / "nope.png")
+
+
+def test_printed_view_keeps_what_a_3x4_page_shows():
+    import numpy as np
+    from src.digitization.lead_detection import printed_view
+    leads = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
+    v = printed_view(np.ones((5000, 12)), 500, leads)
+    seconds = (~np.isnan(v)).sum(0) / 500
+    assert seconds[1] == 10 and all(seconds[i] == 2.5 for i in range(12) if i != 1)  # II: rhythm strip
+    assert np.isnan(v[:2500, 6]).all() and not np.isnan(v[2500:3750, 6]).any()     # V1: third column

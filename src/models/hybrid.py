@@ -77,7 +77,8 @@ def embeddings(model: torch.nn.Module, x: torch.Tensor, batch: int = 256) -> np.
 
 
 def blend(p_a: np.ndarray, p_b: np.ndarray, w: float) -> np.ndarray:
-    """``w * p_a + (1 - w) * p_b``."""
+    """``w * p_a + (1 - w) * p_b``; ``w`` a number or one weight per class."""
+    w = np.asarray(w, float)
     return w * p_a + (1 - w) * p_b
 
 
@@ -108,7 +109,10 @@ def candidate_proba(name: str, p_arch: dict, F: np.ndarray, E: np.ndarray | None
         t = _trees(model_dir / "feature_trees.joblib")  # a DataFrame is cut to the columns the trees were fit on
         return predict_trees(t["models"], F[t["columns"]].values if isinstance(F, pd.DataFrame) else F)
     if name == "hybrid":
-        return predict_trees(_trees(model_dir / "hybrid_trees.joblib")["models"], np.hstack([E, F]))
+        t = _trees(model_dir / "hybrid_trees.joblib")
+        if isinstance(F, pd.DataFrame):
+            F = F[[c for c in t["columns"] if not c.startswith("emb_")]].values
+        return predict_trees(t["models"], np.hstack([E, F]))
     base, other = name.split("+")
     return blend(candidate_proba(base, p_arch, F, E, model_dir, weights),
                  candidate_proba(other, p_arch, F, E, model_dir, weights), weights[name])

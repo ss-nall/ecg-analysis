@@ -88,20 +88,24 @@ def test_corruptions_change_the_signal_as_described():
     assert (corrupt(x, 500, "flat_chest_leads", rng)[:, 6:] == 0).all()
 
 
-def test_saved_model_reproduces_saved_test_predictions():
-    """CardioLensModel.assess on raw recordings = the notebook's final-model test predictions (needs local data)."""
-    import pytest
+import pytest
+
+
+@pytest.mark.parametrize("hybrid,bundle", [("hybrid", "uncertainty"), ("hybrid_v2", "uncertainty_v2")])
+def test_saved_model_reproduces_saved_test_predictions(hybrid, bundle):
+    """CardioLensModel.assess on raw recordings = the notebook's final-model test predictions (needs local data);
+    Milestone 6 model and iteration 2 model."""
     from src.utils.config import load_config
     cfg = load_config()
     art = cfg["paths"]["artifacts_dir"]
-    f = art / "models" / "hybrid" / "preds_test.npz"
-    if not (f.exists() and (art / "models" / "uncertainty" / "uncertainty.joblib").exists()
+    f = art / "models" / hybrid / "preds_test.npz"
+    if not (f.exists() and (art / "models" / bundle / "uncertainty.joblib").exists()
             and cfg["datasets"]["ptbxl"]["root"].exists()):
         pytest.skip("trained artefacts or PTB-XL not available")
     from src.data.dataset_loader import load_ptbxl_metadata
     from src.data.wfdb_loader import load_record
     from src.models.predict import CardioLensModel
-    m = CardioLensModel(cfg)
+    m = CardioLensModel(cfg, bundle)
     ptb = load_ptbxl_metadata(cfg["datasets"]["ptbxl"]["root"])
     z = np.load(f)
     pc = apply_calibrators(m.u["calibrators"], z["p"][:3])

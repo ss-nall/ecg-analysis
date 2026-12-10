@@ -48,3 +48,18 @@ def detect_leads(layout: dict, img_shape: tuple[int, int], px_per_mm: float, pag
                           "x1": int(round(r["x_start"] + (t1 - start) / total * span)),
                           "y": r["y"], "y0": int(y0), "y1": int(y1), "t0_s": t0, "t1_s": t1})
     return boxes
+
+
+def printed_view(x, fs: float, lead_names: list[str], layout: str = "3x4+1"):
+    """What a printed page of ``layout`` keeps of a full recording ``x [samples, leads]``: other samples become NaN.
+
+    The same gaps a reconstruction of that page has, without any digitisation error (Experiment B', notebook 19).
+    """
+    import numpy as np
+    out = np.full(np.shape(x), np.nan, dtype=np.float32)
+    for row in TEMPLATES[layout]:
+        for lead, t0, t1 in row:
+            if lead in lead_names:
+                j = lead_names.index(lead)
+                out[int(t0 * fs):int(t1 * fs), j] = np.asarray(x)[int(t0 * fs):int(t1 * fs), j]
+    return out

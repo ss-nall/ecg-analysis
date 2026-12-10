@@ -63,6 +63,7 @@ max_epochs = 30
 patience = 5                      # early stopping on validation macro ROC-AUC
 seed = 42
 architectures = ["cnn", "resnet", "transformer"]
+deployed = "uncertainty_v2"       # artefact folder (artifacts/models/<deployed>/uncertainty.joblib) CardioLensModel loads
 
 [model.tuning]                    # Optuna, validation split only
 n_trials = 6
@@ -78,3 +79,11 @@ target_coverage = 0.90        # selective prediction: share of validation record
 corruption_records = 500      # test-fold records used for controlled input failures
 min_qrs_amplitude_mv = 0.5    # gate: largest QRS over 12 leads below this is implausible (< 0.05 % of training records)
 seed = 42
+
+# --- Milestone 8 -------------------------------------------------------------
+[backend]
+storage_dir = "data/uploads"      # uploaded files and results; under data/, so never committed
+max_upload_mb = 15
+allowed_types = ["png", "jpeg", "pdf"]   # checked by file signature, not by the file name
+cors_origins = ["http://localhost:5173"] # the React dev server
+retention_days = 7                # uploads and results older than this are deleted at startup

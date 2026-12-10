@@ -1,4 +1,4 @@
-"""Builds notebooks/CardioLens_Complete_ML_Pipeline.ipynb (Milestones 1-6).
+"""Builds notebooks/CardioLens_Complete_ML_Pipeline.ipynb (Milestones 1-9).
 Usage: python scripts/build_notebook.py [--execute]
 Observation text lives in scripts/notebook_observations.json (written from executed outputs)."""
 import json
@@ -44,8 +44,11 @@ md("""
 **Status:** Milestones 1 (dataset exploration, label mapping), 2 (signal cleaning, quality control, leakage-safe
 splits), 3 (ECG image processing: correction, layout, leads, waveform segmentation), 4 (image-to-signal
 reconstruction), 5 (feature extraction and diagnostic models: training, optimisation, evaluation) and 6
-(explainability and uncertainty) are complete.
-Sections 16–20 are stubs, filled in as each milestone lands.
+(explainability and uncertainty) are complete, followed by an improvement iteration over Milestones 5–6 ("Iteration
+2"), clinical interpretation and urgency rules (Milestone 7, sections 16–17), the FastAPI backend and React frontend
+that run the same code (Milestone 8, section 18) and validation with research experiments A–E on external data
+(Milestone 9, sections 19–20). The clinical content and urgency rules are **working assumptions pending cardiologist
+review**; no clinician has reviewed any part of this project yet.
 
 > ⚠️ CardioLens is a research system. Its outputs are *potential ECG findings*, not diagnoses, and a negative result
 > never rules out heart disease.
@@ -1636,7 +1639,7 @@ first result, not as a replacement chosen after seeing both.
 """)
 viz("Selected improvement vs Milestone 5 CNN (test)", """
 X_all = tabular(feats, ptb).set_index(feats.ecg_id.values)
-F_test = X_all.loc[test["ids_test"]].values
+F_test = X_all.loc[test["ids_test"]]   # named columns: each tree model picks the measurements it was fitted on
 E_test = embeddings(ckpt["cnn"][0], test["x_test"]) if "hybrid" in SELECTED_2 else None
 p_sel2 = candidate_proba(SELECTED_2, p_test, F_test, E_test, HYB_DIR, hyb_summary["blend_weight_deep"])
 np.savez(HYB_DIR / "preds_test.npz", ecg_id=test["ids_test"], y=y_test, p=p_sel2)
@@ -1983,7 +1986,7 @@ cres = {}
 for k, v in cset.items():
     xk = to_input(v["signals"], stats)
     pk = {a: predict_proba(ckpt[a][0], v["signals"], stats) for a in ARCHS}
-    Fk = tabular(v["features"], ptb).values
+    Fk = tabular(v["features"], ptb)
     pf = candidate_proba(SELECTED_2, pk, Fk, None, HYB_DIR, hyb_summary["blend_weight_deep"])
     dk = ood.score(embeddings(cnn, xk))
     gate = quality_gate(v["quality"][QCOLS], v["features"], dk, OOD_THR, QRULES, UC["min_qrs_amplitude_mv"])
@@ -2050,7 +2053,7 @@ backend will call. The cell below runs it on raw test recordings and checks that
 code("""
 from src.models.predict import CardioLensModel
 from src.data.wfdb_loader import load_record
-CLM = CardioLensModel(cfg)
+CLM = CardioLensModel(cfg, "uncertainty")   # the Milestone 6 model evaluated in this section
 chk = []
 for j in range(10):
     eid = int(test["ids_test"][j]); x_raw, meta_raw = load_record(cfg["datasets"]["ptbxl"]["root"] / ptb.loc[eid, "filename_hr"])
@@ -2084,16 +2087,722 @@ md("""
 * Calibration is fitted on the validation fold, so it is only as representative as that fold (one centre, one period).
 """)
 
-# ============================================================ Sections 16-20 stubs
-stubs = [
-    (16, "Clinical Interpretation", 7, "src/clinical/interpretation.py"),
-    (17, "Urgency Assessment", 7, "src/clinical/urgency_rules.py (clinician-reviewed rules only)"),
-    (18, "Complete Pipeline Integration", 8, "end-to-end inference via src/models/predict.py"),
-    (19, "Research Experiments", 9, "Experiments A–E"),
-    (20, "Final Research Results", 9, "summary of verified results only"),
-]
-for n, title, m, mods in stubs:
-    md(f"## {n}. {title}\n\n_Not implemented yet: planned for **Milestone {m}** ({mods})._")
+# ============================================================ Iteration 2 (revisits Milestones 5-6)
+md("""
+## Iteration 2: a better model (Milestones 5–6 revisited)
+
+**Why:** after Milestone 6, HYP was the weakest class (test sensitivity 0.645). Atrial enlargement (LAO/LAE, RAO/RAE)
+is defined by P waves the measurements did not describe, and the CNN learned the five superclasses only.
+
+**Plan (each step kept only if it helps on validation, compared by paired bootstrap):**
+1. Measurements v2: P-wave terms for atrial overload, Q waves and QRS area per lead, QRS voltage sum, R/S ratio in V1.
+2. CNN training recipe: auxiliary outputs for the 22 PTB-XL diagnostic subclasses (LVH, LAO/LAE, IMI, CLBBB, ...) and
+   random 2.5 s crops with noise; then five seeds of the best recipe, averaged.
+3. Feature trees v2, tuned by cross-validation inside the training split; CNN + trees blend weight on validation.
+4. Phase 6 refitted on the new model: calibration, thresholds, uncertainty, OOD detector, quality gate, explanations.
+5. **One** test evaluation of the final model against the Milestone 6 model.
+
+**Training hardware:** the iteration-2 CNNs were trained on a GPU (Google Colab, `notebooks/colab_training.ipynb`,
+same code and seeds). GPU kernels round differently from CPU ones, so a CPU rerun gives slightly different weights.
+The checkpoints themselves were verified on CPU: they reproduce their saved validation predictions to 4e-6.
+
+**Test data:** the test fold is used a fourth time, once, after every choice below was fixed on validation.
+""")
+code("""
+from scipy.special import expit
+from src.evaluation.metrics import paired_bootstrap
+from src.models.predict import load_members
+from src.data.label_mapping import ptbxl_subclasses
+V2_DIR, HYB2_DIR = MODEL_DIR / "v2", MODEL_DIR / "hybrid_v2"
+UB2_FILE = MODEL_DIR / "uncertainty_v2" / "uncertainty.joblib"
+if REBUILD_MODELS or not (HYB2_DIR / "summary.json").exists():
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "train_fusion_v2.py"), "--recipe", "cnn_aux_crop"], check=True)
+if REBUILD_MODELS or not UB2_FILE.exists():
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "fit_uncertainty.py"), "--hybrid", "hybrid_v2", "--out", "uncertainty_v2"], check=True)
+hyb2 = json.loads((HYB2_DIR / "summary.json").read_text())
+UB2 = load_joblib(UB2_FILE)
+hv2 = np.load(HYB2_DIR / "preds_val.npz")
+assert (hv2["ecg_id"] == hyb_val["ecg_id"]).all()
+SEL_V2 = hyb2["selected"]
+print("deployed model (configs/default.toml, model.deployed):", cfg["model"]["deployed"], "| selected candidate:", SEL_V2)
+""")
+viz("Measurements v2: do the new measurements separate their target abnormality from normal ECGs? (training split)", """
+st = load_scp_statements(PTB_ROOT)
+tr_ids = cache_idx[(cache_idx.row >= 0) & (cache_idx.split == "train")].ecg_id.values
+sub = ptb.loc[tr_ids, "scp_codes"].map(lambda c: set(ptbxl_subclasses(c, st)))
+ft = feats.set_index("ecg_id").loc[tr_ids]
+PAIRS = [("p_amp_ii_mv", "RAO/RAE", "v1"), ("ptf_V1_mv_ms", "LAO/LAE", "new"), ("p_V1_neg_mv", "LAO/LAE", "new"),
+         ("p_area_II_mv_ms", "LAO/LAE", "new"), ("p_dur_ms", "LAO/LAE", "v1"), ("rs_ratio_V1", "RVH", "new"),
+         ("qrs_voltage_sum_mv", "LVH", "new"), ("sokolow_lyon_mv", "LVH", "v1"), ("q_III_mv", "IMI", "new"),
+         ("q_aVF_mv", "IMI", "new"), ("q_V2_mv", "AMI", "new"), ("qrs_area_V2_mv_ms", "AMI", "new")]
+rows = []
+for col, sc, ver in PAIRS:
+    pos_, neg_ = sub.map(lambda s: sc in s).values, sub.map(lambda s: s == {"NORM"}).values
+    m = (pos_ | neg_) & ft[col].notna().values
+    a = roc_auc_score(pos_[m], ft[col].values[m])
+    rows.append({"measurement": col, "target": sc, "version": ver, "AUC (abnormal vs normal)": max(a, 1 - a),
+                 "direction": "higher in abnormal" if a >= 0.5 else "lower in abnormal", "abnormal records": int(pos_[m].sum()),
+                 "measurable": m.sum() / (pos_ | neg_).sum()})
+MV2 = pd.DataFrame(rows)
+fig, ax = plt.subplots(figsize=(9, 4.5))
+ax.barh(MV2.measurement + "  (" + MV2.target + ")", MV2["AUC (abnormal vs normal)"],
+        color=[PALETTE[1] if v == "new" else PALETTE[0] for v in MV2.version])
+ax.axvline(0.5, color="grey", ls=":"); ax.set_xlim(0.4, 1); ax.invert_yaxis(); ax.set_xlabel("ROC-AUC (orange = new in v2, blue = v1)")
+plt.tight_layout(); plt.show()
+display(MV2.set_index("measurement").round(3))
+""", "i2_measurements")
+viz("CNN training recipes vs the Milestone 5 CNN (validation, paired bootstrap)", """
+base_p = val["cnn"]["p"]
+runs2 = {d.name: np.load(d / "preds_val.npz") for d in sorted(V2_DIR.glob("*")) if (d / "summary.json").exists()}
+ens_members = [k for k in runs2 if k.startswith("cnn_aux_crop")]
+runs2_p = {k: v["p"] for k, v in runs2.items()} | {f"cnn_aux_crop, mean of {len(ens_members)} seeds": np.mean([runs2[k]["p"] for k in ens_members], 0)}
+assert np.allclose(runs2_p[f"cnn_aux_crop, mean of {len(ens_members)} seeds"], hv2["cnn_v2"])
+rec_rows = {}
+for k, p in runs2_p.items():
+    b = paired_bootstrap(y_val, base_p, p, n=500, seed=UC["seed"])
+    s = json.loads((V2_DIR / k / "summary.json").read_text()) if k in runs2 else {}
+    rec_rows[k] = {"val macro AUC": roc_auc_score(y_val, p, average="macro"), "val HYP AUC": roc_auc_score(y_val[:, 4], p[:, 4]),
+                   **{f"Δ {c}": b.loc[c, "auc_diff"] for c in SUPERCLASSES}, "Δ macro": b.loc["macro", "auc_diff"],
+                   "Δ macro 95% CI": f"[{b.loc['macro', 'ci_low']:+.4f}, {b.loc['macro', 'ci_high']:+.4f}]",
+                   "Δ HYP 95% CI": f"[{b.loc['HYP', 'ci_low']:+.4f}, {b.loc['HYP', 'ci_high']:+.4f}]",
+                   "_ci": (b.loc["macro", ["ci_low", "ci_high"]].values, b.loc["HYP", ["ci_low", "ci_high"]].values),
+                   "best epoch": s.get("best_epoch"), "device": s.get("device")}
+REC = pd.DataFrame(rec_rows).T
+fig, ax = plt.subplots(1, 2, figsize=(15, 3.8), sharey=True)
+for j, (lab, col) in enumerate([("Δ macro", 0), ("Δ HYP", 1)]):
+    for i, k in enumerate(REC.index):
+        lo, hi = REC.loc[k, "_ci"][col]; d = REC.loc[k, lab]
+        ax[j].errorbar(d, i, xerr=[[d - lo], [hi - d]], fmt="o", color=PALETTE[1] if "mean of" in k else PALETTE[0], capsize=3)
+    ax[j].axvline(0, color="grey", ls=":"); ax[j].set_title(f"{lab} ROC-AUC vs Milestone 5 CNN (95% CI)")
+ax[0].set_yticks(range(len(REC)), REC.index); ax[0].invert_yaxis(); plt.tight_layout(); plt.show()
+display(REC.drop(columns="_ci").astype({c: float for c in REC.columns if c.startswith(("val", "Δ")) and "CI" not in c}).round(4))
+""", "i2_recipes")
+viz("Fusion: CNN v2 seed ensemble + feature trees v2 (validation)", """
+tun = pd.read_csv(HYB2_DIR / "tree_tuning.csv")
+print("feature-tree hyperparameters chosen by 4-fold CV within the training split:", hyb2["tree_params"])
+display(tun.head(5).round(4))
+cand2 = {"Milestone 6 final (cnn+features v1)": hyb_val[SELECTED_2], "CNN v2 (5 seeds)": hv2["cnn_v2"],
+         "feature trees v2": hv2["features"], f"CNN v2 + trees v2 (selected)": hv2[SEL_V2]}
+FU = pd.DataFrame({k: {**{c: roc_auc_score(y_val[:, j], p[:, j]) for j, c in enumerate(SUPERCLASSES)},
+                       "macro": roc_auc_score(y_val, p, average="macro")} for k, p in cand2.items()}).T
+fig, ax = plt.subplots(figsize=(11, 3.8))
+FU.T.plot.bar(ax=ax, color=PALETTE[:len(FU)], width=0.8); ax.set_ylim(0.85, 0.97); ax.set_ylabel("validation ROC-AUC")
+ax.legend(fontsize=7, ncol=2); ax.tick_params(axis="x", rotation=0); plt.tight_layout(); plt.show()
+display(FU.round(4))
+print("blend weight of the CNN:", hyb2["blend_weight_deep"], "| per-class weights used:", hyb2["per_class_weights"],
+      "| out-of-fold per-class vs global (within validation):", hyb2["oof_per_class_vs_global"])
+""", "i2_fusion")
+code("""
+# Phase 6 refitted for the iteration-2 model (scripts/fit_uncertainty.py on train/validation only)
+pv2 = hv2[SEL_V2]; pcv2 = apply_calibrators(UB2["calibrators"], pv2); TH2 = UB2["thresholds"]
+assert np.allclose(TH2, optimise_thresholds(y_val, pcv2))
+display(pd.DataFrame({"Milestone 6": {"calibration": UB["calibration_method"], "uncertainty score": UB["uncertainty_score"],
+                                      "abstain above": UB["abstain_above"], "OOD threshold": UB["ood_threshold"], **dict(zip(SUPERCLASSES, UB["thresholds"]))},
+                      "iteration 2": {"calibration": UB2["calibration_method"], "uncertainty score": UB2["uncertainty_score"],
+                                      "abstain above": UB2["abstain_above"], "OOD threshold": UB2["ood_threshold"], **dict(zip(SUPERCLASSES, TH2))}}))
+# screening operating point for HYP, fixed on validation: highest threshold with validation sensitivity >= 0.80
+hyp_val_p = pcv2[:, 4]
+cands_t = np.unique(hyp_val_p)
+TH_HYP_SCREEN = max(t for t in cands_t if (hyp_val_p[y_val[:, 4] == 1] >= t).mean() >= 0.80)
+print(f"HYP screening threshold (validation sensitivity >= 0.80): {TH_HYP_SCREEN:.4f}")
+""")
+code("""
+# ---- the single test evaluation of iteration 2 ----
+nets2 = {a: load_members([MODEL_DIR / c for c in UB2["checkpoints"][a]]) for a in UB2["checkpoints"]}
+p_test2 = {a: expit(predict_logits(m, test["x_test"])) for a, m in nets2.items()}
+F_test = X_all.loc[test["ids_test"]]
+p_fin2 = candidate_proba(SEL_V2, p_test2, F_test, None, HYB2_DIR, hyb2["blend_weight_deep"])
+np.savez(HYB2_DIR / "preds_test.npz", ecg_id=test["ids_test"], y=y_test, p=p_fin2)
+pct2 = apply_calibrators(UB2["calibrators"], p_fin2)
+feat_test2 = candidate_proba("features", p_test2, F_test, None, HYB2_DIR, {})
+members_test2 = [p_test2[a] for a in UB2["checkpoints"]] + [feat_test2]
+""")
+viz("Final test comparison: iteration 2 vs the Milestone 6 model (same test records, paired bootstrap)", """
+bt = paired_bootstrap(y_test, p_sel2, p_fin2, n=1000, seed=UC["seed"])
+t1, o1 = evaluate_multilabel_model(y_test, pc_test, th_cal)
+t2_, o2_ = evaluate_multilabel_model(y_test, pct2, TH2)
+FIN = pd.DataFrame({"AUC M6": t1.roc_auc, "AUC v2": t2_.roc_auc, "Δ AUC": bt.auc_diff.loc[SUPERCLASSES],
+                    "Δ 95% CI": [f"[{bt.loc[c, 'ci_low']:+.4f}, {bt.loc[c, 'ci_high']:+.4f}]" for c in SUPERCLASSES],
+                    "P(v2 better)": bt.p_better.loc[SUPERCLASSES], "PR-AUC M6": t1.pr_auc, "PR-AUC v2": t2_.pr_auc,
+                    "sens M6": t1.sensitivity, "sens v2": t2_.sensitivity, "spec M6": t1.specificity, "spec v2": t2_.specificity,
+                    "F1 M6": t1.f1, "F1 v2": t2_.f1})
+fig, ax = plt.subplots(1, 2, figsize=(16, 3.8))
+for i, c in enumerate(SUPERCLASSES):
+    d, lo, hi = bt.loc[c, ["auc_diff", "ci_low", "ci_high"]]
+    ax[0].errorbar(d, i, xerr=[[d - lo], [hi - d]], fmt="o", color=CLASS_COLORS.get(c, PALETTE[0]), capsize=3)
+d, lo, hi = bt.loc["macro", ["auc_diff", "ci_low", "ci_high"]]
+ax[0].errorbar(d, 5, xerr=[[d - lo], [hi - d]], fmt="s", color="black", capsize=3)
+ax[0].set_yticks(range(6), [*SUPERCLASSES, "macro"]); ax[0].invert_yaxis(); ax[0].axvline(0, color="grey", ls=":")
+ax[0].set_title("test ROC-AUC: iteration 2 minus Milestone 6 (95% CI)")
+FIN[["sens M6", "sens v2", "F1 M6", "F1 v2"]].plot.bar(ax=ax[1], color=[PALETTE[0], PALETTE[1], PALETTE[2], PALETTE[3]], width=0.8)
+ax[1].set_ylim(0.4, 1); ax[1].tick_params(axis="x", rotation=0); ax[1].legend(fontsize=7, ncol=4); ax[1].set_title("at each model's validation thresholds")
+plt.tight_layout(); plt.show()
+display(FIN.round(4))
+display(pd.DataFrame({"Milestone 6": o1, "iteration 2": o2_}).T[["macro_roc_auc", "macro_pr_auc", "macro_f1", "macro_sensitivity", "macro_specificity"]].round(4))
+""", "i2_final_test")
+viz("HYP in detail (test): sensitivity by hypertrophy subtype, and a screening operating point", """
+st = load_scp_statements(PTB_ROOT)
+sub_t = ptb.loc[test["ids_test"], "scp_codes"].map(lambda c: set(ptbxl_subclasses(c, st)))
+rows = []
+for sc in ["LVH", "LAO/LAE", "RVH", "RAO/RAE", "SEHYP"]:
+    m = sub_t.map(lambda s: sc in s).values & (y_test[:, 4] == 1)
+    rows.append({"subtype": sc, "test records": int(m.sum()),
+                 "sens M6": (pc_test[m, 4] >= th_cal[4]).mean() if m.sum() >= 10 else np.nan,
+                 "sens v2": (pct2[m, 4] >= TH2[4]).mean() if m.sum() >= 10 else np.nan,
+                 "sens v2 screening": (pct2[m, 4] >= TH_HYP_SCREEN).mean() if m.sum() >= 10 else np.nan})
+HS = pd.DataFrame(rows).set_index("subtype")
+op = []
+for name, p, t in [("M6, F1 threshold", pc_test[:, 4], th_cal[4]), ("v2, F1 threshold", pct2[:, 4], TH2[4]), ("v2, screening threshold", pct2[:, 4], TH_HYP_SCREEN)]:
+    yp, yt = p >= t, y_test[:, 4] == 1
+    op.append({"operating point": name, "threshold": t, "sensitivity": yp[yt].mean(), "specificity": (~yp[~yt]).mean(),
+               "PPV": yt[yp].mean(), "flagged share": yp.mean()})
+OP = pd.DataFrame(op).set_index("operating point")
+fig, ax = plt.subplots(1, 2, figsize=(15, 3.6))
+HS[["sens M6", "sens v2", "sens v2 screening"]].dropna(how="all").plot.bar(ax=ax[0], color=[PALETTE[0], PALETTE[1], PALETTE[3]])
+ax[0].set_ylim(0, 1); ax[0].tick_params(axis="x", rotation=0); ax[0].set_title("HYP sensitivity by subtype (n ≥ 10 only)"); ax[0].legend(fontsize=7)
+OP[["sensitivity", "specificity", "PPV"]].plot.barh(ax=ax[1], color=[PALETTE[1], PALETTE[0], PALETTE[2]]); ax[1].invert_yaxis(); ax[1].set_xlim(0, 1)
+ax[1].set_title("HYP operating points (test)"); ax[1].legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(HS.round(3)); display(OP.round(3))
+""", "i2_hyp")
+viz("Phase 6 on the iteration-2 model (test): calibration, uncertainty, abstention", """
+U2_test = uncertainty_scores(pct2, TH2, members_test2, UB2["uncertainty_ref"])
+err2 = record_error(y_test, pct2, TH2); wrong2 = err2 > 0
+U2SEL, U2THR = UB2["uncertainty_score"], UB2["abstain_above"]
+ans2 = U2_test[U2SEL] <= U2THR
+rows = []
+for name, y_, p_raw, p_cal, th_, u_, uthr, err_ in [("Milestone 6", y_test, p_test_final, pc_test, th_cal, U_test[U_SEL], U_THR, err_test),
+                                                     ("iteration 2", y_test, p_fin2, pct2, TH2, U2_test[U2SEL], U2THR, err2)]:
+    a_ = u_ <= uthr
+    rows.append({"model": name, "macro ECE before": np.mean([expected_calibration_error(y_[:, k], p_raw[:, k]) for k in range(5)]),
+                 "macro ECE after": np.mean([expected_calibration_error(y_[:, k], p_cal[:, k]) for k in range(5)]),
+                 "uncertainty AUROC (wrong vs right)": roc_auc_score(err_ > 0, u_), "answered share": a_.mean(),
+                 "decision error, all": err_.mean(), "decision error, answered": err_[a_].mean(),
+                 "missed finding, answered": missed(y_[a_], p_cal[a_], th_).mean()})
+P6 = pd.DataFrame(rows).set_index("model")
+fig, ax = plt.subplots(1, 2, figsize=(14, 3.6))
+for k, c in enumerate(SUPERCLASSES):
+    cb = calibration_bins(y_test[:, k], pct2[:, k]); ax[0].plot(cb.mean_pred, cb.frac_pos, marker="o", ms=3, label=c, color=CLASS_COLORS.get(c))
+ax[0].plot([0, 1], [0, 1], ":", color="grey"); ax[0].set_title(f"iteration 2 calibrated ({UB2['calibration_method']})"); ax[0].legend(fontsize=7)
+ax[0].set_xlabel("mean predicted probability"); ax[0].set_ylabel("observed frequency")
+for (name, e_, u_), col in zip([("Milestone 6", err_test, U_test[U_SEL]), ("iteration 2", err2, U2_test[U2SEL])], [PALETTE[0], PALETTE[1]]):
+    rc = risk_coverage(e_, u_); ax[1].plot(rc.coverage, rc.risk, color=col, label=name)
+ax[1].set_xlabel("coverage"); ax[1].set_ylabel("share of decisions wrong"); ax[1].legend(fontsize=7); ax[1].set_title("risk-coverage")
+plt.tight_layout(); plt.show()
+display(P6.round(4))
+""", "i2_phase6")
+viz("Iteration 2: OOD detector and quality gate on controlled failures (same corrupted test records)", """
+ood2, OOD2 = UB2["ood"], UB2["ood_threshold"]
+ood_net2 = load_model(MODEL_DIR / UB2["ood_model"])[0]
+d_test2 = ood2.score(embeddings(ood_net2, test["x_test"]))
+rows = []
+for k, v in cset.items():
+    pk = {a: predict_proba(m, v["signals"], stats) for a, m in nets2.items()}
+    Fk = tabular(v["features"], ptb)
+    pf = apply_calibrators(UB2["calibrators"], candidate_proba(SEL_V2, pk, Fk, None, HYB2_DIR, hyb2["blend_weight_deep"]))
+    dk = ood2.score(embeddings(ood_net2, to_input(v["signals"], stats)))
+    g = quality_gate(v["quality"][QCOLS], v["features"], dk, OOD2, QRULES, UC["min_qrs_amplitude_mv"])
+    acc = g.accepted.values
+    rows.append({"input": "clean" if k == "none" else k, "rejected M6": 1 - cres[k]["gate"].accepted.mean(), "rejected v2": 1 - acc.mean(),
+                 "OOD AUROC vs clean v2": np.nan if k == "none" else roc_auc_score(np.r_[np.zeros(len(d_test2[pos])), np.ones(len(dk))], np.r_[d_test2[pos], dk]),
+                 "macro AUC accepted M6": evaluate_multilabel_model(y_c[cres[k]["gate"].accepted.values], cres[k]["p"][cres[k]["gate"].accepted.values], th_cal)[1]["macro_roc_auc"] if cres[k]["gate"].accepted.sum() > 50 else np.nan,
+                 "macro AUC accepted v2": evaluate_multilabel_model(y_c[acc], pf[acc], TH2)[1]["macro_roc_auc"] if acc.sum() > 50 else np.nan})
+GT2 = pd.DataFrame(rows).set_index("input")
+fig, ax = plt.subplots(figsize=(10, 4))
+GT2[["macro AUC accepted M6", "macro AUC accepted v2"]].plot.barh(ax=ax, color=[PALETTE[0], PALETTE[1]]); ax.invert_yaxis(); ax.set_xlim(0.4, 1)
+ax.set_title("macro ROC-AUC on records the gate accepted (empty = fewer than 50 accepted)"); ax.legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(GT2.round(3))
+print(f"OOD threshold v2 (validation p99): {OOD2:.1f}; clean test records flagged OOD: {(d_test2 > OOD2).mean():.2%}")
+""", "i2_gate")
+viz("Explanations of the iteration-2 model vs the Milestone 5 CNN (same validation records)", """
+ens2 = nets2["cnn_v2"]
+pred_v2_val = pcv2 >= TH2
+N_IG = 60
+ig2_file = ART / "explainability" / "ig_val_v2.npz"
+sel2 = {c: np.array([i for i in expl_idx[c] if pred_v2_val[i, k]][:N_IG]) for k, c in enumerate(SUPERCLASSES)}
+if ig2_file.exists() and all((np.load(ig2_file)[f"idx_{c}"] == sel2[c]).all() for c in SUPERCLASSES):
+    z = np.load(ig2_file); attrs2 = {c: z[f"attr_{c}"].astype(np.float32) for c in SUPERCLASSES}
+else:
+    attrs2 = {c: attribute(ens2, x_val[sel2[c]], k, steps=UC["ig_steps"])[0] for k, c in enumerate(SUPERCLASSES)}
+    np.savez_compressed(ig2_file, **{f"idx_{c}": sel2[c] for c in SUPERCLASSES}, **{f"attr_{c}": attrs2[c].astype(np.float16) for c in SUPERCLASSES})
+pos_in_v1 = {c: np.searchsorted(expl_idx[c], sel2[c]) for c in SUPERCLASSES}
+rows = []
+for k, c in enumerate(SUPERCLASSES):
+    rp = [r_peaks(i) for i in sel2[c]]
+    ph1 = np.nanmean(phase_shares(attrs[c][pos_in_v1[c]], rp, FS_IN), 0); ph2 = np.nanmean(phase_shares(attrs2[c], rp, FS_IN), 0)
+    d1 = deletion_curve(cnn, x_val[sel2[c]], attrs[c][pos_in_v1[c]], k, seed=UC["seed"])
+    d2 = deletion_curve(ens2, x_val[sel2[c]], attrs2[c], k, seed=UC["seed"])
+    li1, li2 = lead_importance(attrs[c][pos_in_v1[c]]).mean(0), lead_importance(attrs2[c]).mean(0)
+    rows.append({"class": c, "records": len(sel2[c]), **{f"{p} share M5": ph1[j] for j, p in enumerate(PHASES_S)},
+                 **{f"{p} share v2": ph2[j] for j, p in enumerate(PHASES_S)},
+                 "top lead M5": LEADS12[int(li1.argmax())], "top lead v2": LEADS12[int(li2.argmax())],
+                 "prob drop top-10% M5": d1["attributed"][0] - d1["attributed"][3], "prob drop top-10% v2": d2["attributed"][0] - d2["attributed"][3],
+                 "prob drop random-10% v2": d2["random"][0] - d2["random"][3]})
+XP = pd.DataFrame(rows).set_index("class")
+fig, ax = plt.subplots(1, 2, figsize=(15, 3.6))
+ph_cols = list(PHASES_S)
+XP[[f"{p} share v2" for p in ph_cols]].set_axis(ph_cols, axis=1).plot.barh(ax=ax[0], stacked=True, color=PALETTE[:3]); ax[0].invert_yaxis()
+ax[0].set_title("iteration 2: share of attribution per beat phase"); ax[0].legend(fontsize=7)
+XP[["prob drop top-10% M5", "prob drop top-10% v2", "prob drop random-10% v2"]].plot.barh(ax=ax[1], color=[PALETTE[0], PALETTE[1], "grey"])
+ax[1].invert_yaxis(); ax[1].set_title("faithfulness: probability drop after deleting 10% of samples"); ax[1].legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(XP.round(3))
+""", "i2_explain")
+code("""
+# The deployed model (config model.deployed) reproduces this section's test predictions from raw recordings
+CLM2 = CardioLensModel(cfg)
+assert CLM2.u is not None and cfg["model"]["deployed"] == "uncertainty_v2"
+chk = []
+for j in np.random.default_rng(UC["seed"]).choice(len(test["ids_test"]), 10, replace=False):
+    eid = int(test["ids_test"][j]); x_raw, meta = load_record(PTB_ROOT / ptb.loc[eid, "filename_hr"])
+    o = CLM2.assess(x_raw, meta["fs"], meta["lead_names"], ptb.age[eid], ptb.sex[eid])
+    pr = np.array(list(o["probabilities"].values())) if o["accepted"] else np.full(5, np.nan)
+    chk.append({"ecg_id": eid, "accepted": o["accepted"], "max |prob diff|": np.nanmax(np.abs(pr - pct2[j])) if o["accepted"] else np.nan,
+                "OOD distance diff": abs(o["ood_distance"] - d_test2[j])})
+    assert (not o["accepted"]) or np.allclose(pr, pct2[j], atol=1e-3)
+    assert abs(o["ood_distance"] - d_test2[j]) < 1e-2
+display(pd.DataFrame(chk).set_index("ecg_id"))
+print("CardioLensModel (deployed iteration-2 bundle) reproduces the notebook on raw test recordings.")
+""")
+md("""
+### Iteration 2: limitations
+* The test fold has now been looked at four times. Every choice in this iteration was fixed on validation first, but
+  repeated looks still make the test numbers slightly optimistic; the external datasets in Milestone 9 are the honest check.
+* One recipe search, small: two changes and their combination, five seeds of the winner. Wider networks and other
+  augmentations were not tried.
+* The subclass outputs are trained but not reported or used: they are a training signal only, and subclass labels
+  (e.g. RAO/RAE, 99 records in all of PTB-XL) are too rare to evaluate.
+* GPU-trained checkpoints: a CPU retrain from the same code and seed gives slightly different weights and scores.
+* The HYP screening operating point trades specificity for sensitivity; which point to use is a clinical decision,
+  not a modelling one.
+""")
+
+# ============================================================ Section 16
+md("""
+## 16. Clinical Interpretation
+
+`src/clinical/interpretation.py` turns one `CardioLensModel.assess` result into structured, plain-language findings:
+a status (assessed / low confidence / not assessed), the flagged categories with what they can and cannot mean, and
+the measurements against adult reference ranges. It never states a diagnosis, never reports a measurement it could not
+make reliably, and attaches the no-reassurance statement to every negative result.
+
+⚠️ **Review status:** the wording and reference ranges were drafted from published ECG standards (AHA/ACCF/HRS 2007–2009
+recommendations, Fourth Universal Definition of MI) **without clinician input**. They are working assumptions until a
+cardiologist reviews them (`docs/clinical_content.md`, `docs/review_packet/`).
+""")
+code("""
+from src.clinical.interpretation import interpret, CATEGORY_INFO, MEASUREMENTS, REVIEW_STATUS
+display(pd.DataFrame({c: {"shown as": i["title"], "what it does not mean": i["not_meaning"], "sources": ", ".join(i["sources"])}
+                      for c, i in CATEGORY_INFO.items()}).T)
+display(pd.DataFrame([{"measurement": m[1], "key": m[0], "low": m[3], "high": m[4], "unit": m[2], "source": m[7]} for m in MEASUREMENTS]))
+# the deployed model's outputs on the test fold, in the same structure assess() returns
+ft_test = feats.set_index("ecg_id").loc[test["ids_test"]].reset_index()   # `ft` was reused for training rows above
+gate_test2 = quality_gate(qt, ft_test, d_test2, OOD2, QRULES, UC["min_qrs_amplitude_mv"])
+meas_test = feats.set_index("ecg_id").loc[test["ids_test"]]
+def assessed(j):
+    acc = bool(gate_test2.accepted[j])
+    return {"accepted": acc, "reject_reasons": [r for r in gate_test2.reject_reasons[j].split(";") if r],
+            "probabilities": dict(zip(SUPERCLASSES, pct2[j].round(4))) if acc else None,
+            "positive": dict(zip(SUPERCLASSES, pct2[j] >= TH2)) if acc else None, "thresholds": dict(zip(SUPERCLASSES, TH2)),
+            "abstain": acc and U2_test[U2SEL][j] > U2THR, "uncertainty": float(U2_test[U2SEL][j]),
+            "measurements": meas_test.iloc[j].to_dict()}
+A_test = [assessed(j) for j in range(len(y_test))]
+I_test = [interpret(a, ptb.sex[int(e)]) for a, e in zip(A_test, test["ids_test"])]
+""")
+viz("Interpretation outcomes on the test fold", """
+st_ = pd.Series([i["status"] for i in I_test])
+nf = np.array([len(i["findings"]) for i in I_test]); ntrue = (y_test[:, 1:] == 1).sum(1)
+fig, ax = plt.subplots(1, 3, figsize=(17, 3.6))
+st_.value_counts().reindex(["assessed", "low_confidence", "not_assessed"]).plot.bar(ax=ax[0], color=[PALETTE[0], PALETTE[3], PALETTE[7]])
+ax[0].set_title("interpretation status"); ax[0].tick_params(axis="x", rotation=0)
+pd.crosstab(np.minimum(ntrue, 3), np.minimum(nf, 3)).rename(index={3: "3+"}, columns={3: "3+"}).plot.bar(ax=ax[1], stacked=True, color=PALETTE[:4])
+ax[1].set_xlabel("abnormal categories in the label"); ax[1].set_title("flagged findings (colour) vs labelled abnormalities"); ax[1].legend(title="flagged", fontsize=7)
+ms = pd.DataFrame([{m["label"]: m["status"] for m in i["measurements"] if m["key"] != "flags"} for i in I_test])
+(ms == "unreliable").mean().sort_values().plot.barh(ax=ax[2], color=PALETTE[4]); ax[2].set_title("share of measurements reported as 'not measured reliably'")
+plt.tight_layout(); plt.show()
+display(st_.value_counts(normalize=True).round(3).to_frame("share"))
+norm_only = (y_test[:, 0] == 1) & (ntrue == 0)
+print("records labelled normal only:", norm_only.sum(), "| of these shown with >= 1 abnormal finding:", (nf[norm_only] > 0).mean().round(3))
+print("records with >= 1 labelled abnormality:", (ntrue > 0).sum(), "| of these with no finding shown:", (nf[ntrue > 0] == 0).mean().round(3))
+for j in [int(np.flatnonzero((nf > 0) & (st_ == "assessed").values)[0]), int(np.flatnonzero(st_ == "not_assessed")[0])]:
+    i = I_test[j]; print(f"\\n--- test record {int(test['ids_test'][j])} ({i['status']}) ---\\n{i['headline']}\\n{i['summary']}")
+""", "m16_interpretation")
+
+# ============================================================ Section 17
+md("""
+## 17. Urgency Assessment
+
+`src/clinical/urgency_rules.py` is a separate safety layer. Emergency symptoms (chest pain, pain spreading to the arm or
+jaw, severe breathlessness, fainting, cold sweat with chest discomfort) give emergency advice **before and without**
+any AI processing. Otherwise the highest level among the rules that fire wins: `emergency`, `prompt` (doctor within
+24–48 h) or `routine`. There is no "all clear" level, and every output carries the no-reassurance statement.
+
+⚠️ The rules are **working assumptions, not clinician-approved** (no cardiologist was available for this milestone).
+Their rationale and basis are listed with each rule in `docs/clinical_content.md`.
+""")
+code("""
+from src.clinical.urgency_rules import assess_urgency, symptom_triage, RULES, SYMPTOMS
+display(pd.DataFrame(RULES, columns=["id", "level", "when", "rationale", "basis"]).set_index("id"))
+# scenario matrix: every symptom level x typical model outcomes (deterministic)
+def fake(pos=(), accepted=True, **m):
+    return {"accepted": accepted, "reject_reasons": [] if accepted else ["signal_unusable"], "abstain": False,
+            "positive": {c: c in pos for c in SUPERCLASSES} if accepted else None, "measurements": {"hr_bpm": 70.0, "qtc_bazett_ms": 420.0, **m}}
+OUTCOMES = {"no finding": fake(["NORM"]), "MI": fake(["MI"]), "STTC": fake(["STTC"]), "CD or HYP": fake(["HYP"]),
+            "QTc 520 ms": fake(["NORM"], qtc_bazett_ms=520.0), "HR 35 bpm": fake(["NORM"], hr_bpm=35.0), "not assessed": fake(accepted=False)}
+SYMS = {"none": [], "fatigue": ["fatigue"], "palpitations": ["palpitations"], "chest pain": ["chest_pain"]}
+display(pd.DataFrame({s: {o: assess_urgency(v, a)["level"] for o, a in OUTCOMES.items()} for s, v in SYMS.items()}))
+U_levels = pd.Series([assess_urgency([], a)["level"] for a in A_test])
+assert all(assess_urgency(["chest_pain"], a)["level"] == "emergency" for a in A_test[:200])   # symptoms always dominate
+assert all(assess_urgency([], a)["no_reassurance"] for a in A_test)
+""")
+viz("Urgency guidance on the test fold (no symptoms reported), by labelled category", """
+lv = ["routine", "prompt", "emergency"]
+rows = {}
+for k, c in enumerate(SUPERCLASSES):
+    m = y_test[:, k] == 1
+    if c == "NORM":
+        m &= (y_test[:, 1:] == 0).all(1); c = "NORM only"
+    rows[c] = U_levels[m].value_counts(normalize=True).reindex(lv).fillna(0)
+UL = pd.DataFrame(rows).T
+fig, ax = plt.subplots(figsize=(9, 3.6))
+UL.plot.barh(ax=ax, stacked=True, color=[PALETTE[0], PALETTE[3], PALETTE[1]]); ax.invert_yaxis(); ax.set_xlim(0, 1)
+ax.set_xlabel("share of test records"); ax.legend(fontsize=7, ncol=3); ax.set_title("urgency level without symptoms")
+plt.tight_layout(); plt.show()
+display(UL.round(3))
+print("no rule raises emergency without symptoms (by design); emergencies without symptoms:",
+      (U_levels == "emergency").sum(), "emergencies without symptoms")
+""", "m17_urgency")
+
+# ============================================================ Section 18
+md("""
+## 18. Complete Pipeline Integration
+
+`src/pipeline.analyze_image` runs the whole chain on one image or PDF, the same function the backend calls:
+
+ECG image → image preprocessing → lead detection → waveform segmentation → signal reconstruction
+(`digitize_image`) → signal preprocessing → feature extraction → deep-learning prediction → uncertainty and quality gate
+(`CardioLensModel.assess`) → explainability (`CardioLensModel.explain`) → clinical interpretation → urgency guidance.
+
+Every stage records its status and time; a failing stage stops the analysis with a reason (the backend shows "could not
+be assessed") instead of producing an unreliable interpretation. Below: one test-fold record captured three ways, then
+the backend API is run on the same file and must return the same numbers.
+""")
+code("""
+from src.pipeline import analyze_image
+img_root = cfg["datasets"]["ecg_image_db"]["root"]
+tdb = pd.read_csv(META / "targets_ecg_image_db.csv")
+d0_test = tdb[(tdb.subset == "D0") & tdb.ptbxl_ecg_id.isin(test["ids_test"]) & (tdb.label_status == "labelled")]
+demo = d0_test[(d0_test.MI == 1) | (d0_test.HYP == 1)].sort_values("record_id").iloc[0]
+eid = int(demo.ptbxl_ecg_id); jt = int(np.flatnonzero(test["ids_test"] == eid)[0])
+age_ = None if ptb.age[eid] > 120 else int(ptb.age[eid])   # PTB-XL codes ages over 89 as 300
+runs = {}
+for var, kind in [("02", "machine render"), ("04", "colour scan"), ("06", "phone photo")]:
+    path = next((img_root / "D0" / demo.record_id).glob(f"{demo.record_id}_{var}.*"))
+    runs[kind] = analyze_image(path, CLM2, symptoms=[], age=age_, sex=ptb.sex[eid])
+print(f"record {demo.record_id} (PTB-XL {eid}); labels:", [c for c in SUPERCLASSES if demo[c] == 1])
+display(pd.DataFrame({k: {s["stage"]: f"{s['status']} ({s.get('seconds', '-')} s)" for s in r["stages"]} | {"result": r["status"]}
+                      for k, r in runs.items()}))
+""")
+viz("One ECG through the full pipeline: detected leads, reconstruction and outputs", """
+fig = plt.figure(figsize=(18, 9)); gs = fig.add_gridspec(3, 3, height_ratios=[1.3, 1, 1])
+for c_, (kind, r) in enumerate(runs.items()):
+    ax = fig.add_subplot(gs[0, c_]); d = r["digitization"]
+    if d.get("image") is not None:
+        im = d["image"].copy()
+        for b in d["lead_boxes"]:
+            cv2.rectangle(im, (b["x0"], b["y0"]), (b["x1"], b["y1"]), (40, 120, 220), 4)
+        ax.imshow(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
+    ax.set_title(f"{kind}: {d['status']}, {d['leads_reconstructed']} leads"); ax.axis("off")
+x_true, meta_true = load_record(PTB_ROOT / ptb.loc[eid, "filename_hr"])
+for r_, lead in enumerate(["II", "V2"]):
+    ax = fig.add_subplot(gs[1 + r_, :]); li = LEADS12.index(lead); t = np.arange(5000) / 500
+    ax.plot(t, x_true[:5000, li], color="black", lw=1.2, label="original WFDB signal")
+    for (kind, r), col in zip(runs.items(), [PALETTE[0], PALETTE[1], PALETTE[3]]):
+        if r["digitization"].get("signal") is not None:
+            ax.plot(t, r["digitization"]["signal"][:, li], lw=0.8, color=col, alpha=0.85, label=kind)
+    ax.set_ylabel(f"{lead} (mV)"); ax.legend(fontsize=7, ncol=4, loc="upper right")
+ax.set_xlabel("time (s)"); plt.tight_layout(); plt.show()
+rows = {"original signal (notebook, Experiment A)": dict(zip(SUPERCLASSES, pct2[jt].round(3)))}
+for kind, r in runs.items():
+    a = r["assessment"]
+    rows[kind] = (a["probabilities"] if a and a["accepted"] else {c: np.nan for c in SUPERCLASSES}) | \
+                 {"status": r["status"], "headline": (r["interpretation"] or {}).get("headline", r["reason"]), "urgency": r["urgency"]["level"]}
+display(pd.DataFrame(rows).T)
+""", "m18_pipeline")
+code("""
+# Consistency: the backend API returns exactly what the pipeline returns for the same file and configuration
+import os, tempfile, time as _t
+from fastapi.testclient import TestClient
+os.environ["CARDIOLENS_STORAGE_DIR"] = tempfile.mkdtemp()
+from backend.main import create_app
+src_file = next((img_root / "D0" / demo.record_id).glob(f"{demo.record_id}_02.*"))
+with TestClient(create_app()) as api_client:
+    aid = api_client.post("/api/ecg/upload", files={"file": (src_file.name, src_file.read_bytes(), "image/png")}).json()["analysis_id"]
+    api_client.post("/api/ecg/analyze", json={"analysis_id": aid, "age": age_, "sex": "female" if ptb.sex[eid] == 1 else "male"})
+    while (res_api := api_client.get(f"/api/ecg/results/{aid}").json())["status"] in ("queued", "running"):
+        _t.sleep(0.5)
+p_api = res_api["result"]["assessment"]["probabilities"]; p_nb = runs["machine render"]["assessment"]["probabilities"]
+display(pd.DataFrame({"notebook pipeline": p_nb, "backend API": p_api}))
+assert all(abs(p_api[c] - p_nb[c]) < 1e-6 for c in SUPERCLASSES) and res_api["result"]["urgency"]["level"] == runs["machine render"]["urgency"]["level"]
+print("Backend and notebook produce identical predictions, interpretation status and guidance for the same input.")
+""")
+
+# ============================================================ Section 19
+md("""
+## 19. Research Experiments (Milestone 9: validation)
+
+> *How reliably can multiple cardiac abnormalities be identified from real-world ECG images using image-to-signal
+> reconstruction and uncertainty-aware deep learning?*
+
+All runs below score the **deployed iteration-2 model** through the same code the backend uses
+(`scripts/run_validation.py`, results cached in `artifacts/validation/`); nothing is trained or tuned on these data,
+except the Experiment C image model, which is trained on training-split pages only.
+
+| Experiment | Data | What is compared |
+|---|---|---|
+| A: original signals | PTB-XL test fold (2,158 records) | reference (section "Iteration 2") |
+| B: reconstructed signals | every ECG-Image-Database D0 page of the PTB-XL test-fold records (110 records × 12 capture variants) | same records, original vs rebuilt signal |
+| C: direct image classification | D0 pages; 2D CNN trained on training-split pages (`scripts/train_image_model.py`) | same test pages as B |
+| D: image robustness | 60 test-fold machine renders × 7 degradations × 2 severities (`src/evaluation/image_corruptions.py`) | against the clean render |
+| E: uncertainty | all of the above + external data | abstention / rejection vs error |
+| External | Chapman-Shaoxing signals (6,000 random labelled records; China) and ECG-Image-Database D1 pages (Emory, USA; 300 records × 3 variants) | against PTB-XL test |
+
+**Labels on external data.** Chapman-Shaoxing and D1 use other coding systems; many records carry codes with no
+superclass (e.g. sinus bradycardia, atrial fibrillation). An absent superclass is therefore **not** treated as a
+confirmed negative: each class is scored as *records labelled with the class* versus *records labelled normal*
+("class vs normal" ROC-AUC). The same measure is computed on PTB-XL for comparison.
+
+**Patient-level separation.** Every D0 page inherits the PTB-XL patient split of its source record, so all capture
+variants of an ECG are on the same side; Experiment C trains on training-split pages only.
+""")
+code("""
+VAL_DIR = ART / "validation"
+need = [VAL_DIR / f"{p}.csv" for p in ("expB", "external_images", "robustness", "chapman")]
+if REBUILD_MODELS or not all(p.exists() for p in need):
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "run_validation.py")], check=True)
+IMG_DIR = MODEL_DIR / "image_cnn"
+if REBUILD_MODELS or not (IMG_DIR / "preds_test.npz").exists():
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "train_image_model.py")], check=True)
+EB = pd.read_csv(VAL_DIR / "expB.csv", dtype={"variant": str}); EX = pd.read_csv(VAL_DIR / "external_images.csv", dtype={"variant": str})
+RB = pd.read_csv(VAL_DIR / "robustness.csv"); CH = pd.read_csv(VAL_DIR / "chapman.csv")
+PC = [f"p_{c}" for c in SUPERCLASSES]
+VARIANT_NAME = {"01": "PDF render", "02": "PNG render", "15": "PNG render, green grid", "14": "PDF, green grid", "04": "colour scan",
+                "12": "colour scan 2", "05": "B&W scan", "13": "B&W scan 2", "06": "phone photo", "10": "phone photo 2",
+                "11": "phone photo 3", "07": "photo of monitor"}
+
+def macro_auc_safe(y, p):
+    ks = [k for k in range(y.shape[1]) if 0 < y[:, k].sum() < len(y)]
+    return np.mean([roc_auc_score(y[:, k], p[:, k]) for k in ks]) if ks else np.nan
+
+def vs_normal(y, p, min_pos=10):
+    # class k: records labelled k vs records labelled NORM and nothing else (absent labels are not negatives)
+    norm = (y[:, 0] == 1) & (y[:, 1:].sum(1) == 0)
+    out = {}
+    for k, c in enumerate(SUPERCLASSES[1:], 1):
+        pos = y[:, k] == 1
+        out[c] = roc_auc_score(np.r_[np.ones(pos.sum()), np.zeros(norm.sum())], np.r_[p[pos, k], p[norm, k]]) if pos.sum() >= min_pos and norm.sum() >= min_pos else np.nan
+    out["NORM vs any labelled abnormality"] = roc_auc_score(norm[norm | (y[:, 1:].sum(1) > 0)], p[norm | (y[:, 1:].sum(1) > 0), 0])
+    return out
+test_pos = pd.Series(np.arange(len(test["ids_test"])), index=test["ids_test"])
+""")
+viz("Experiment A vs B: original vs reconstructed signals of the same test-fold records, by capture type", """
+rows = []
+for v, g in EB.groupby("variant"):
+    acc = g[g.status == "complete"]
+    j = test_pos.loc[acc.ptbxl_ecg_id].values
+    yb = acc[SUPERCLASSES].values
+    rows.append({"variant": v, "capture": VARIANT_NAME.get(v, v), "pages": len(g), "digitised (grid + layout)": (g.dig_status == "ok").mean(),
+                 "assessed (passed gate)": (g.status == "complete").mean(), "abstained (of assessed)": acc.abstain.mean() if len(acc) else np.nan,
+                 "macro AUC, B (reconstructed)": macro_auc_safe(yb, acc[PC].values) if len(acc) >= 30 else np.nan,
+                 "macro AUC, A (original, same records)": macro_auc_safe(yb, pct2[j]) if len(acc) >= 30 else np.nan})
+AB = pd.DataFrame(rows).set_index("variant").sort_values("assessed (passed gate)", ascending=False)
+acc_all = EB[EB.status == "complete"]; j_all = test_pos.loc[acc_all.ptbxl_ecg_id].values
+bt_ab = paired_bootstrap(acc_all[SUPERCLASSES].values, pct2[j_all], acc_all[PC].values, n=500, seed=UC["seed"])
+fig, ax = plt.subplots(1, 2, figsize=(17, 4.2))
+AB[["digitised (grid + layout)", "assessed (passed gate)"]].set_index(AB.capture).plot.barh(ax=ax[0], color=[PALETTE[7], PALETTE[0]])
+ax[0].invert_yaxis(); ax[0].set_xlim(0, 1); ax[0].set_title("share of pages processed"); ax[0].legend(fontsize=7)
+AB[["macro AUC, A (original, same records)", "macro AUC, B (reconstructed)"]].set_index(AB.capture).plot.barh(ax=ax[1], color=["black", PALETTE[1]])
+ax[1].invert_yaxis(); ax[1].set_xlim(0.5, 1); ax[1].set_title("macro ROC-AUC on assessed pages (variants with >= 30)"); ax[1].legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(AB.round(3))
+print("all assessed pages pooled: B minus A per class (paired bootstrap):"); display(bt_ab.round(4))
+""", "m19_ab")
+md("""
+**Experiment B′: what the page layout alone costs.** A standard 3×4 page prints each lead for 2.5 s (only lead II
+has a 10 s rhythm strip), while the model was trained on complete 10 s recordings. Scoring the *original* signals of
+the same records cut to exactly what such a page shows (`printed_view`, no digitisation error at all) separates the
+two causes of the A → B drop: missing signal versus reconstruction error.
+""")
+viz("Experiment B′: original signals, full vs cut to the printed 3×4 layout", """
+from src.digitization.lead_detection import printed_view
+rows = []
+for e in sorted(set(EB.ptbxl_ecg_id.astype(int))):
+    x, h = load_record(PTB_ROOT / ptb.loc[e, "filename_hr"])
+    ag = None if ptb.age[e] > 120 else ptb.age[e]
+    for view, xv in (("full 10 s", x), ("printed layout", printed_view(x, 500.0, LEADS12))):
+        a = CLM2.assess(xv, 500.0, LEADS12, ag, ptb.sex[e])
+        rows.append({"ptbxl_ecg_id": e, "view": view, "accepted": a["accepted"], **{f"p_{c}": (a["probabilities"] or {}).get(c, np.nan) for c in SUPERCLASSES}})
+LV = pd.DataFrame(rows)
+ok = LV.groupby("ptbxl_ecg_id").accepted.all(); ok = ok[ok].index
+yl = EB.drop_duplicates("ptbxl_ecg_id").set_index("ptbxl_ecg_id").loc[ok, SUPERCLASSES].values
+b_acc = EB[(EB.status == "complete") & EB.ptbxl_ecg_id.isin(ok)]
+res = {}
+for view, g in LV[LV.ptbxl_ecg_id.isin(ok)].groupby("view"):
+    pv = g.set_index("ptbxl_ecg_id").loc[ok, PC].values
+    res[view] = {**{c: roc_auc_score(yl[:, k], pv[:, k]) for k, c in enumerate(SUPERCLASSES)}, "macro": macro_auc_safe(yl, pv),
+                 "mean p(MI) without MI label": pv[yl[:, 1] == 0, 1].mean()}
+res["reconstructed pages (B)"] = {**{c: roc_auc_score(b_acc[c], b_acc[f"p_{c}"]) for c in SUPERCLASSES}, "macro": macro_auc_safe(b_acc[SUPERCLASSES].values, b_acc[PC].values),
+                                  "mean p(MI) without MI label": b_acc.p_MI[b_acc.MI == 0].mean()}
+LB = pd.DataFrame(res).T[["NORM", "MI", "STTC", "CD", "HYP", "macro", "mean p(MI) without MI label"]]
+fig, ax = plt.subplots(figsize=(11, 3.8))
+LB[["NORM", "MI", "STTC", "CD", "HYP", "macro"]].T.plot.bar(ax=ax, color=["black", PALETTE[3], PALETTE[1]], width=0.8)
+ax.set_ylim(0.5, 1); ax.set_ylabel("ROC-AUC"); ax.tick_params(axis="x", rotation=0); ax.legend(fontsize=7)
+plt.tight_layout(); plt.show()
+print(f"records accepted in both views: {len(ok)} of {LV.ptbxl_ecg_id.nunique()}"); display(LB.round(3))
+""", "m19_layout")
+viz("Experiment C: direct image classification vs reconstruction (same test pages)", """
+zc = np.load(IMG_DIR / "preds_test.npz", allow_pickle=True)
+C = pd.DataFrame({"record_id": zc["record_id"], "variant": zc["variant"]}).assign(**{f"c_{c}": zc["p"][:, k] for k, c in enumerate(SUPERCLASSES)})
+C[SUPERCLASSES] = zc["y"]
+img_sum = json.loads((IMG_DIR / "summary.json").read_text())
+M = EB.merge(C[["record_id", "variant", *[f"c_{c}" for c in SUPERCLASSES]]], on=["record_id", "variant"], how="left")
+rows = []
+for v, g in M.groupby("variant"):
+    a_ = g[g.status == "complete"]; yv, ya = g[SUPERCLASSES].values, a_[SUPERCLASSES].values
+    cc = [f"c_{c}" for c in SUPERCLASSES]
+    rows.append({"capture": VARIANT_NAME.get(v, v), "pages": len(g), "C: all pages": macro_auc_safe(yv, g[cc].values),
+                 "C: pages B assessed": macro_auc_safe(ya, a_[cc].values) if len(a_) >= 30 else np.nan,
+                 "B: assessed pages": macro_auc_safe(ya, a_[PC].values) if len(a_) >= 30 else np.nan, "B coverage": len(a_) / len(g)})
+CB = pd.DataFrame(rows).set_index("capture")
+fig, ax = plt.subplots(figsize=(11, 4.2))
+CB[["C: all pages", "C: pages B assessed", "B: assessed pages"]].plot.barh(ax=ax, color=[PALETTE[4], PALETTE[2], PALETTE[1]])
+ax.invert_yaxis(); ax.set_xlim(0.4, 1); ax.set_xlabel("macro ROC-AUC (test pages)"); ax.legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(CB.round(3))
+print("image CNN:", {k: img_sum[k] for k in ("best_epoch", "val_macro_auc", "n")}, "| pooled test macro AUC, all pages:",
+      round(macro_auc_safe(C[SUPERCLASSES].values, C[[f'c_{c}' for c in SUPERCLASSES]].values), 4))
+""", "m19_c")
+viz("Experiment D: robustness to image degradations (60 test-fold renders)", """
+from src.evaluation.image_corruptions import KINDS as IKINDS
+clean = RB[RB.kind == "clean"].set_index("record_id")
+rows = []
+for (k, s), g in RB[RB.kind != "clean"].groupby(["kind", "severity"]):
+    g = g.set_index("record_id"); both = g.index[(g.status == "complete") & (clean.loc[g.index].status == "complete")]
+    pc_, pd_ = clean.loc[both, PC].values, g.loc[both, PC].values
+    rows.append({"degradation": k, "severity": s, "assessed": (g.status == "complete").mean(), "digitised": (g.dig_status == "ok").mean(),
+                 "mean |Δp| vs clean": np.abs(pd_ - pc_).mean() if len(both) else np.nan,
+                 "decisions unchanged vs clean": ((pd_ >= TH2) == (pc_ >= TH2)).all(1).mean() if len(both) else np.nan,
+                 "top reject reason": g.reject_reasons.dropna().str.split(";").explode().value_counts().index[0] if g.reject_reasons.notna().any() else
+                                      (g.dig_status[g.dig_status != "ok"].value_counts().index[0] if (g.dig_status != "ok").any() else "")})
+RD = pd.DataFrame(rows)
+print(f"clean renders assessed: {(clean.status == 'complete').mean():.2f}")
+fig, ax = plt.subplots(1, 2, figsize=(16, 4))
+RD.pivot(index="degradation", columns="severity", values="assessed").plot.barh(ax=ax[0], color=[PALETTE[0], PALETTE[1]])
+ax[0].set_xlim(0, 1); ax[0].set_title("share assessed (1 = mild, 2 = strong)"); ax[0].legend(title="severity", fontsize=7)
+RD.pivot(index="degradation", columns="severity", values="decisions unchanged vs clean").plot.barh(ax=ax[1], color=[PALETTE[0], PALETTE[1]])
+ax[1].set_xlim(0, 1); ax[1].set_title("records whose 5 decisions match the clean render (assessed in both)"); ax[1].legend(title="severity", fontsize=7)
+plt.tight_layout(); plt.show()
+display(RD.set_index(["degradation", "severity"]).round(3))
+""", "m19_d")
+viz("External validation: Chapman-Shaoxing signals and D1 (Emory) pages vs the PTB-XL test fold", """
+ok_ch = CH[CH.accepted]
+EXT = {"PTB-XL test (signals)": vs_normal(y_test[gate_test2.accepted.values], pct2[gate_test2.accepted.values]),
+       "Chapman-Shaoxing (signals)": vs_normal(ok_ch[SUPERCLASSES].values, ok_ch[PC].values)}
+for v in ["01", "04", "06"]:
+    g = EX[(EX.variant == v) & (EX.status == "complete")]
+    EXT[f"D1 Emory: {VARIANT_NAME[v]}"] = vs_normal(g[SUPERCLASSES].values, g[PC].values)
+EXT = pd.DataFrame(EXT).T
+cov = {"PTB-XL test (signals)": (gate_test2.accepted.mean(), (U2_test[U2SEL][gate_test2.accepted.values] > U2THR).mean(), (d_test2 > OOD2).mean()),
+       "Chapman-Shaoxing (signals)": (CH.accepted.mean(), ok_ch.abstain.mean(), (CH.ood_distance > OOD2).mean())}
+for v in ["01", "04", "06"]:
+    g = EX[EX.variant == v]; a_ = g[g.status == "complete"]
+    cov[f"D1 Emory: {VARIANT_NAME[v]}"] = ((g.status == "complete").mean(), a_.abstain.mean(), (g.ood_distance > OOD2).mean())
+EXT[["assessed", "abstained (of assessed)", "OOD flagged"]] = pd.DataFrame(cov, index=["a", "b", "c"]).T.values
+EXT["records"] = [len(y_test), len(CH)] + [int((EX.variant == v).sum()) for v in ["01", "04", "06"]]
+fig, ax = plt.subplots(1, 2, figsize=(17, 4))
+EXT[["MI", "STTC", "CD", "HYP"]].plot.bar(ax=ax[0], color=[CLASS_COLORS.get(c) for c in ["MI", "STTC", "CD", "HYP"]], width=0.8)
+ax[0].set_ylim(0.5, 1); ax[0].set_ylabel("class vs normal ROC-AUC"); ax[0].tick_params(axis="x", rotation=20); ax[0].legend(fontsize=7, ncol=4)
+EXT[["assessed", "abstained (of assessed)", "OOD flagged"]].plot.bar(ax=ax[1], color=[PALETTE[0], PALETTE[3], PALETTE[1]], width=0.8)
+ax[1].set_ylim(0, 1); ax[1].tick_params(axis="x", rotation=20); ax[1].legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(EXT.round(3))
+print("Chapman reject reasons:", CH.reject_reasons.dropna().str.split(";").explode().value_counts().to_dict())
+print("Chapman positives per class among accepted:", {c: int(ok_ch[c].sum()) for c in SUPERCLASSES})
+""", "m19_external")
+viz("Experiment E: does the system know when not to answer? (all evaluation sets)", """
+def known_errors(df, probs, th):
+    # decision errors only where the label is informative: labelled classes are positives; a normal-only record makes every abnormal class a negative
+    y = df[SUPERCLASSES].values; norm = (y[:, 0] == 1) & (y[:, 1:].sum(1) == 0)
+    known = (y == 1) | norm[:, None]
+    wrong = ((probs >= th) != (y == 1)) & known
+    return wrong.sum(1) / np.maximum(known.sum(1), 1), known.any(1)
+rows = []
+sets = {"PTB-XL test": (pd.DataFrame(y_test[gate_test2.accepted.values], columns=SUPERCLASSES).assign(abstain=(U2_test[U2SEL] > U2THR)[gate_test2.accepted.values]), pct2[gate_test2.accepted.values]),
+        "Exp. B pages": (EB[EB.status == "complete"], EB[EB.status == "complete"][PC].values),
+        "Chapman-Shaoxing": (ok_ch, ok_ch[PC].values), "D1 Emory pages": (EX[EX.status == "complete"], EX[EX.status == "complete"][PC].values)}
+for name, (df, pr) in sets.items():
+    e, k_ = known_errors(df, pr, TH2); ab = df.abstain.values.astype(bool)
+    rows.append({"set": name, "assessed records": len(df), "abstained": ab.mean(), "error, answered": e[~ab & k_].mean(), "error, abstained": e[ab & k_].mean(),
+                 })
+ER = pd.DataFrame(rows).set_index("set")
+rej = {"PTB-XL test": 1 - gate_test2.accepted.mean(), "Exp. B pages": (EB.status != "complete").mean(),
+       "Chapman-Shaoxing": 1 - CH.accepted.mean(), "D1 Emory pages": (EX.status != "complete").mean(),
+       "Exp. D strong degradations": (RB[RB.severity == 2].status != "complete").mean()}
+fig, ax = plt.subplots(1, 2, figsize=(15, 3.8))
+pd.Series(rej).plot.barh(ax=ax[0], color=PALETTE[7]); ax[0].set_xlim(0, 1); ax[0].invert_yaxis(); ax[0].set_title("share not assessed (stopped or rejected)")
+ER[["error, answered", "error, abstained"]].plot.barh(ax=ax[1], color=[PALETTE[0], PALETTE[1]]); ax[1].invert_yaxis(); ax[1].set_title("decision error (informative labels only)"); ax[1].legend(fontsize=7)
+plt.tight_layout(); plt.show()
+display(ER.round(3)); display(pd.Series(rej, name="not assessed").round(3).to_frame())
+""", "m19_e")
+code("""
+# Failure analysis and cardiologist review packet (docs/review_packet/): the cases a clinician should see first
+RP = ROOT / "docs" / "review_packet"; RP.mkdir(parents=True, exist_ok=True)
+acc_m = gate_test2.accepted.values
+rows = []
+for j in range(len(y_test)):
+    if not acc_m[j]:
+        kind = "rejected by quality gate"
+    else:
+        fn = [c for k, c in enumerate(SUPERCLASSES) if y_test[j, k] == 1 and pct2[j, k] < TH2[k] and c != "NORM"]
+        fp = [c for k, c in enumerate(SUPERCLASSES) if y_test[j, k] == 0 and pct2[j, k] >= TH2[k] and c != "NORM"]
+        kind = "false negative: " + ",".join(fn) if fn else ("false positive: " + ",".join(fp) if fp else ("abstained" if A_test[j]["abstain"] else "correct"))
+    rows.append({"ptbxl_ecg_id": int(test["ids_test"][j]), "case_type": kind, "labels": ",".join(c for k, c in enumerate(SUPERCLASSES) if y_test[j, k]),
+                 **{f"p_{c}": round(float(pct2[j, k]), 3) for k, c in enumerate(SUPERCLASSES)}, "uncertainty": round(float(U2_test[U2SEL][j]), 3),
+                 "reject_reasons": gate_test2.reject_reasons[j], "headline_shown": I_test[j]["headline"],
+                 "urgency_no_symptoms": U_levels[j], "reviewer_agrees_with_label": "", "reviewer_agrees_with_output": "", "reviewer_comment": ""})
+CASES = pd.DataFrame(rows)
+rng_ = np.random.default_rng(UC["seed"])
+pick = pd.concat([g.sample(min(len(g), 15), random_state=UC["seed"]) for _, g in CASES[CASES.case_type != "correct"].groupby(CASES.case_type.str.split(":").str[0])]
+                 + [CASES[CASES.case_type == "correct"].sample(15, random_state=UC["seed"])])
+pick.to_csv(RP / "cases_ptbxl_test.csv", index=False)
+FA = CASES.case_type.str.split(":").str[0].value_counts().to_frame("test records")
+FA["share"] = FA["test records"] / len(CASES)
+fn_cls = CASES.case_type[CASES.case_type.str.startswith("false negative")].str.split(": ").str[1].str.split(",").explode().value_counts()
+display(FA.round(3)); print("false negatives by class (records):", fn_cls.to_dict())
+print(f"review packet: {len(pick)} cases written to docs/review_packet/cases_ptbxl_test.csv (public PTB-XL ids only)")
+""")
+
+# ============================================================ Section 20
+md("""
+## 20. Final Research Results
+
+The tables below are assembled from the results computed above (nothing is re-estimated here). The written summary
+follows the tables.
+""")
+code("""
+final = pd.DataFrame({
+    "PTB-XL test, original signals (A)": {"macro ROC-AUC": o2_["macro_roc_auc"], "macro F1": o2_["macro_f1"], "HYP sensitivity": t2_.sensitivity["HYP"],
+                                          "assessed": gate_test2.accepted.mean()},
+    "D0 pages, reconstructed (B), pooled": {"macro ROC-AUC": macro_auc_safe(acc_all[SUPERCLASSES].values, acc_all[PC].values),
+                                            "assessed": (EB.status == "complete").mean()},
+    "D0 pages, direct image CNN (C), pooled": {"macro ROC-AUC": macro_auc_safe(C[SUPERCLASSES].values, C[[f"c_{c}" for c in SUPERCLASSES]].values), "assessed": 1.0},
+    "Chapman-Shaoxing signals (external), class vs normal mean": {"macro ROC-AUC": EXT.loc["Chapman-Shaoxing (signals)", ["MI", "STTC", "CD", "HYP"]].mean(),
+                                                                  "assessed": CH.accepted.mean()},
+}).T
+display(final.round(3))
+""")
+md(OBS.get("s20_text", "_(pending: run notebook)_"))
 
 md("## Milestone 1 summary\n\n" + OBS.get("summary", "_(pending)_"))
 md("## Milestone 2 summary\n\n" + OBS.get("summary_m2", "_(pending)_"))
@@ -2101,6 +2810,10 @@ md("## Milestone 3 summary\n\n" + OBS.get("summary_m3", "_(pending)_"))
 md("## Milestone 4 summary\n\n" + OBS.get("summary_m4", "_(pending)_"))
 md("## Milestone 5 summary\n\n" + OBS.get("summary_m5", "_(pending)_"))
 md("## Milestone 6 summary\n\n" + OBS.get("summary_m6", "_(pending)_"))
+md("## Iteration 2 summary\n\n" + OBS.get("summary_i2", "_(pending)_"))
+md("## Milestone 7 summary\n\n" + OBS.get("summary_m7", "_(pending)_"))
+md("## Milestone 8 summary\n\n" + OBS.get("summary_m8", "_(pending)_"))
+md("## Milestone 9 summary\n\n" + OBS.get("summary_m9", "_(pending)_"))
 
 nb = new_notebook(cells=cells, metadata={
     "kernelspec": {"name": "python3", "display_name": "Python 3 (ipykernel)", "language": "python"},
@@ -2109,5 +2822,10 @@ out = ROOT / "notebooks" / "CardioLens_Complete_ML_Pipeline.ipynb"
 if "--execute" in sys.argv:
     from nbclient import NotebookClient
     NotebookClient(nb, timeout=3600, kernel_name="python3", resources={"metadata": {"path": str(out.parent)}}).execute()
+    home = str(Path.home())  # warnings print absolute paths: keep the user's home folder out of the committed notebook
+    for c in nb.cells:
+        for o in c.get("outputs", []):
+            if "text" in o:
+                o["text"] = o["text"].replace(home, "~").replace(home.replace("\\", "/"), "~")
 nbformat.write(nb, out)
 print("wrote", out, len(cells), "cells")

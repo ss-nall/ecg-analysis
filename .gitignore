@@ -12,3 +12,8 @@ __pycache__/
 artifacts/mlflow/
 artifacts/optuna/
 artifacts/explainability/
+frontend/node_modules/
+frontend/dist/
+artifacts/validation/
+artifacts/*.log
+artifacts/colab_logs/

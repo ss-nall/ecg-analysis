@@ -71,3 +71,26 @@ def test_error_analysis_groups():
     r = error_analysis(meta, y, p, 0.5, "sex")
     assert set(r.sex) == {"m", "f"} and len(r) == 10  # group "x" (n=5) dropped
     assert r.sensitivity.notna().all() and error_analysis(meta, y, p, 0.5, "sex", min_pos=1000).sensitivity.isna().all()
+
+
+def test_interrupted_training_resumes_to_the_same_result(tmp_path):
+    rng = np.random.default_rng(0)
+    x = torch.from_numpy(rng.normal(size=(48, 12, 1000)).astype(np.float32))
+    y = (rng.random((48, 5)) > 0.5).astype(np.float32)
+    d = {"x_train": x, "y_train": y, "x_val": x[:24], "y_val": y[:24], "batch_size": 16}
+    full = train_model("cnn", {}, d, max_epochs=3, patience=10, seed=1, checkpoint=tmp_path / "a" / "best.pt", log_mlflow=False)
+
+    class Stop:  # stands in for the process being killed after epoch 2
+        def report(self, score, epoch):
+            if epoch == 1:
+                raise KeyboardInterrupt
+
+        def should_prune(self):
+            return False
+    ck = tmp_path / "b" / "best.pt"
+    with pytest.raises(KeyboardInterrupt):
+        train_model("cnn", {}, d, max_epochs=3, patience=10, seed=1, checkpoint=ck, log_mlflow=False, trial=Stop())
+    assert (tmp_path / "b" / "last.pt").exists()
+    resumed = train_model("cnn", {}, d, max_epochs=3, patience=10, seed=1, checkpoint=ck, log_mlflow=False)
+    assert [h["val_macro_auc"] for h in resumed["history"]] == pytest.approx([h["val_macro_auc"] for h in full["history"]])
+    assert not (tmp_path / "b" / "last.pt").exists()

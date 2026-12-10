@@ -1,8 +1,8 @@
 # CardioLens
 
 Research prototype for AI-assisted analysis of 12-lead ECG **images**: image → reconstructed signal → multi-label
-detection of five PTB-XL superclasses (NORM, MI, STTC, CD, HYP) with explanations, uncertainty and clinician-reviewed
-follow-up guidance.
+detection of five PTB-XL superclasses (NORM, MI, STTC, CD, HYP) with explanations, uncertainty and cautious
+follow-up guidance (drafted from guidelines; clinician review pending).
 
 > ⚠️ Not a medical device. Outputs are potential ECG findings, not diagnoses. A negative result never rules out
 > heart disease. Do not use it for clinical decisions without clinical validation and regulatory assessment.
@@ -11,7 +11,7 @@ follow-up guidance.
 
 ```
 src/  (all reusable logic)  →  notebooks/CardioLens_Complete_ML_Pipeline.ipynb  (research)
-                            →  backend/  (FastAPI inference, later)  →  frontend/ (React, later)
+                            →  src/pipeline.py  →  backend/ (FastAPI)  →  frontend/ (React)
 ```
 The notebook only **imports** from `src/`; it never re-implements pipeline logic.
 
@@ -25,7 +25,11 @@ The notebook only **imports** from `src/`; it never re-implements pipeline logic
 | 4. Image-to-signal reconstruction (calibration, mV/s signal, reference comparison) | ✅ done (section 9) |
 | 5. Feature extraction; multi-label models: CNN, ResNet, Transformer; tuning, thresholds, evaluation | ✅ done (sections 10–13) |
 | 6. Explainability (Integrated Gradients) and uncertainty: calibration, OOD, quality gate, selective prediction | ✅ done (sections 14–15) |
-| 7–10 | planned (see notebook sections 16–20) |
+| Iteration 2 (revisits 5–6): v2 measurements, GPU-trained CNN ensemble, refitted fusion and uncertainty | ✅ done; deployed (`model.deployed = "uncertainty_v2"`) |
+| 7. Clinical interpretation and urgency rules | ✅ done (sections 16–17); **working assumptions, no cardiologist review yet** |
+| 8. Pipeline, FastAPI backend, React frontend | ✅ done (section 18; API = notebook, checked) |
+| 9. Validation: experiments A–E, external data, failure analysis, docs | ✅ done (sections 19–20, `docs/`); clinician review pending |
+| 10. Deployment | not started |
 
 ## Setup
 
@@ -216,3 +220,56 @@ Limitations:
 * A misread sampling rate (19 % caught) and some electrode swaps pass silently, so the upload flow must confirm both.
 * Strong 50 Hz hum is rejected because the 0.5–40 Hz cleaning does not remove it (a notch filter is needed).
 * Abstaining means "cannot assess", never "normal".
+
+## Iteration 2 results (test fold, single evaluation)
+
+| | Milestone 6 | Iteration 2 (deployed) |
+|---|---|---|
+| Macro ROC-AUC | 0.9327 | **0.9362** |
+| Macro PR-AUC | 0.818 | **0.828** |
+| Macro F1 | 0.759 | **0.764** |
+| HYP ROC-AUC | 0.912 | **0.920** |
+| HYP sensitivity (F1 threshold / screening threshold) | 0.637 | 0.649 / 0.821 |
+
+Paired bootstrap: NORM and MI improve with intervals above zero; HYP improves in 97 % of resamples; STTC and CD are
+unchanged. All choices were made on validation. The PTB-XL test fold has now been used four times across the project.
+
+## Clinical interpretation and urgency (Milestone 7)
+
+`src/clinical/interpretation.py` turns `CardioLensModel.assess` output into findings, plain-language explanations and
+measurements against reference ranges; `src/clinical/urgency_rules.py` gives routine / prompt / emergency guidance.
+Emergency symptoms give emergency advice before any AI runs; there is no "all clear". The full content is in
+`docs/clinical_content.md` (regenerate: `python scripts/write_clinical_docs.py`). **No cardiologist has reviewed it**:
+everything is a working assumption drafted from published guidelines.
+
+## Running the app (Milestone 8)
+
+```bash
+uvicorn backend.main:app --port 8000                  # API, docs at http://localhost:8000/docs
+cd frontend && npm install && npm run dev             # http://localhost:5173
+```
+The backend loads the same model bundle the notebook evaluates (`CardioLensModel`), and notebook section 18 checks that
+the API returns identical numbers. Endpoints and data handling: `docs/api.md`. No authentication: local use only.
+
+## Validation (Milestone 9)
+
+```bash
+python scripts/run_validation.py      # experiments B, D and external data on the deployed model (~1 h, CPU)
+python scripts/train_image_model.py   # experiment C image CNN (~2.5 h CPU; resumes after interruption)
+```
+
+| Data | Input | Result |
+|---|---|---|
+| PTB-XL test (2,158) | original signals | macro AUC 0.936 |
+| Chapman-Shaoxing (6,000, China) | signals | class vs normal AUC: MI 0.99 (34 cases), STTC 0.95, CD 0.93, HYP 1.00 |
+| ECG-Image-Database D0 test pages | reconstructed signals | macro AUC 0.75 pooled; 43 % of pages assessed |
+| same records | original signals cut to the printed 3×4 layout | macro AUC 0.80 (full 10 s: 0.95) |
+| D0 test pages | direct image CNN | macro AUC 0.84, all pages |
+| Emory D1 pages (USA) | reconstructed signals | CD 0.94, STTC 0.86, MI 0.71–0.75, HYP 0.62–0.67 |
+
+**Main limitation found:** printed pages show 2.5 s of most leads; the model, trained on 10 s recordings, reads the
+gaps as an infarction pattern (mean MI probability on non-MI records 0.10 → 0.80). Image results are research-only
+until the model is retrained with the printed layout (`printed_view`) and re-validated. Full report:
+`docs/validation_report.md`; model card: `docs/model_card.md`; intended use: `docs/intended_use.md`; review packet
+for a cardiologist: `docs/review_packet/`.
+

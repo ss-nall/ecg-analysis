@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -16,8 +17,10 @@ import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 from torch import nn
+from tqdm import tqdm
 
 from src.models.cnn import ECGCNN
+from src.models.image_cnn import ECGImageCNN
 from src.models.resnet import ECGResNet
 from src.models.transformer import ECGTransformer
 
@@ -27,6 +30,7 @@ DEFAULTS = {
     "cnn": {"width": 64, "dropout": 0.2},
     "resnet": {"width": 64, "dropout": 0.2},
     "transformer": {"dim": 64, "depth": 3, "dropout": 0.1},
+    "image_cnn": {"width": 32, "dropout": 0.3},  # Experiment C: 2D CNN on the ECG page image
 }
 TRAIN_DEFAULTS = {"lr": 1e-3, "weight_decay": 1e-4, "loss": "bce", "aux_weight": 0.0, "crop_s": 0.0, "noise": 0.0}
 N_MAIN = 5  # the five superclass outputs; auxiliary outputs (if any) follow them
@@ -41,6 +45,8 @@ def build_model(arch: str, params: dict) -> nn.Module:
         return ECGCNN(n_classes=n_out, **p)
     if arch == "resnet":
         return ECGResNet(p, n_classes=n_out)
+    if arch == "image_cnn":
+        return ECGImageCNN(n_classes=n_out, **p)
     return ECGTransformer(n_classes=n_out, **p)
 
 
@@ -124,18 +130,29 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
     xt, yt = data["x_train"], torch.from_numpy(data["y_train"].astype(np.float32))
     yaux = torch.from_numpy(data["y_train_aux"].astype(np.float32)) if aux else None
     bs, n = data.get("batch_size", 64), len(xt)
-    history, best = [], {"score": -np.inf, "epoch": -1, "state": None}
+    history, best, start = [], {"score": -np.inf, "epoch": -1, "state": None}, 0
+    last = checkpoint.with_name("last.pt") if checkpoint else None
+    if last:
+        last.parent.mkdir(parents=True, exist_ok=True)
+    if last and last.exists():  # resume an interrupted run (state saved after every epoch)
+        r = torch.load(last, weights_only=False)
+        model.load_state_dict(r["model"]); opt.load_state_dict(r["opt"]); sched.load_state_dict(r["sched"])
+        torch.set_rng_state(r["rng"]); history, best, start = r["history"], r["best"], r["epoch"]
     run = mlflow.start_run(run_name=f"{arch}{'-trial' if trial else ''}", nested=mlflow.active_run() is not None) \
         if log_mlflow else None
     try:
         if run:
             mlflow.log_params({"arch": arch, **hp, "n_train": n, "seed": seed, "device": DEVICE.type,
                                "n_params": sum(p.numel() for p in model.parameters())})
-        for epoch in range(max_epochs):
+        for epoch in range(start, max_epochs):
+            if epoch + 1 - best["epoch"] > patience and best["epoch"] > 0:
+                break  # a resumed run that had already stopped early
             t0 = time.time(); model.train()
             perm = torch.randperm(n)
             total = 0.0
-            for i in range(0, n, bs):
+            bar = tqdm(range(0, n, bs), desc=f"epoch {epoch + 1}/{max_epochs}", unit="batch", mininterval=10,
+                       disable=not data.get("progress"), file=sys.stdout)  # opt-in: long single runs only
+            for i in bar:
                 idx = perm[i:i + bs]
                 opt.zero_grad()
                 out = model(_augment(xt[idx].to(DEVICE), crop, hp["noise"]))
@@ -146,19 +163,25 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
                 loss.backward()
                 opt.step()
                 total += loss.item() * len(idx)
-            logits = predict_logits(model, data["x_val"])
+            logits = predict_logits(model, data["x_val"], batch=data.get("eval_batch", 256))
             val_loss = float(loss_fn(torch.from_numpy(logits).to(DEVICE),
                                      torch.from_numpy(data["y_val"].astype(np.float32)).to(DEVICE)))
             score = macro_auc(data["y_val"], logits)
             rec = {"epoch": epoch + 1, "train_loss": total / n, "val_loss": val_loss, "val_macro_auc": score,
                    "lr": opt.param_groups[0]["lr"], "seconds": time.time() - t0}
             history.append(rec)
+            if data.get("progress"):
+                print(f"epoch {epoch + 1}: val macro AUC {score:.4f} (best {max(score, best['score']):.4f}), "
+                      f"{rec['seconds'] / 60:.1f} min", flush=True)
             if run:
                 mlflow.log_metrics({k: v for k, v in rec.items() if k != "epoch"}, step=epoch + 1)
             sched.step(score)
             if score > best["score"]:
                 best = {"score": score, "epoch": epoch + 1,
                         "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}  # CPU: loads anywhere
+            if last:
+                torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                            "rng": torch.get_rng_state(), "history": history, "best": best, "epoch": epoch + 1}, last)
             if trial is not None:
                 import optuna
                 trial.report(score, epoch)
@@ -171,6 +194,7 @@ def train_model(arch: str, params: dict, data: dict, max_epochs: int, patience: 
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"arch": arch, "params": hp, "state_dict": best["state"], "best_epoch": best["epoch"],
                         "val_macro_auc": best["score"], "history": history}, checkpoint)
+            last.unlink(missing_ok=True)
         if run:
             mlflow.log_metrics({"best_val_macro_auc": best["score"], "best_epoch": best["epoch"]})
             if checkpoint:
